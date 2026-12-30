@@ -1,10 +1,10 @@
 # J-Paean · Home Assistant custom integration
 
 Local Bluetooth control for the J-Paean device used with JoyHub. This is an experimental integration. The initial pilot has been run in Home
-Assistant; v0.2.0 adds experimental time-limited programs and a dashboard card.
-The program engine and card behavior have passed local simulated tests;
-physical operation and rendering inside a live Home Assistant frontend
-still require verification.
+Assistant. v0.2.0 introduced time-limited programs and a dashboard card;
+v0.3.0 introduces explicit connection management and a unified idle timeout.
+The new connection behavior has passed local simulated tests and still
+requires verification on the physical device and Home Assistant frontend.
 
 ## Install with Home Assistant Marketplace (2026.11+)
 
@@ -38,8 +38,9 @@ the minimum declared Marketplace version is 2026.12.0.
    or choose **Add integration → J-Paean**. Confirm the correct advertised
    Bluetooth address. Discovery does not activate output.
 5. Open the new device in Home Assistant. It has three Number entities
-   (Internal Vibration, External Vibration, Thrusting; 0–100%) and a Stop all button. No dashboard changes are made.
-6. Test each channel separately at **1%**, then set it to **0%** or press
+   (Internal Vibration, External Vibration, Thrusting; 0–100%) plus Connect,
+   Disconnect and Stop all buttons. No dashboard changes are made.
+6. Press Connect. Test each channel separately at **1%**, then set it to **0%** or press
    Stop all. Check actual physical behaviour. Test combined low levels only
    after all three individual channels are verified.
 
@@ -49,7 +50,7 @@ proxies; the initial pilot was tested through a proxy, with some connection fail
 fails, move the device closer to a connectable adapter, ensure it is
 advertising, and consult the Bluetooth integration and system logs.
 
-## Dashboard card (v0.2.0)
+## Dashboard card (v0.3.0)
 
 The integration ships its own Home Assistant card (no second Marketplace
 repository or external JavaScript library). Install/update the integration,
@@ -62,6 +63,8 @@ type: custom:j-paean-control-card
 internal: number.j_paean_channel_1
 external: number.j_paean_channel_2
 thrusting: number.j_paean_channel_3
+connect: button.j_paean_connect
+disconnect: button.j_paean_disconnect
 stop: button.j_paean_stop_all
 program: sensor.j_paean_program
 ```
@@ -71,8 +74,13 @@ were renamed or if Home Assistant generated different IDs. The existing
 Number and button unique IDs are unchanged. The card auto-loads with the
 integration; if it is missing, first reload the browser and verify the
 integration version. A manual module resource at
-`/j_paean/j-paean-card.js?v=0.2.0` is a fallback, not normally required.
+`/j_paean/j-paean-card.js?v=0.3.0` is a fallback, not normally required.
 
+- **Connect / Disconnect**: only Connect opens a Bluetooth link. It sends
+  all-off before enabling the controls. Disconnect sends all-off and closes
+  the link immediately; it can also cancel a pending Connect. All output
+  controls are locked when disconnected or connecting. The original card
+  configuration automatically gains these buttons with their default IDs.
 - **Manual**: three wide, vertical 0–100% sliders. A manual command is sent
   on release, not continuously while dragging. The existing 60-second
   all-zero connection grace period is retained.
@@ -84,8 +92,9 @@ integration version. A manual module resource at
   A moving cursor estimates loop position while running; live percentages
   show the latest commanded (not measured) levels. Limits are fixed while a
   program is running. Stop before changing the program or using manual control.
-- **Stop all** is always offered, even while connecting, and attempts
-  all-off and immediate disconnection. Check the physical device if needed.
+- **Stop all** cancels a program (if running) and sends all-off immediately,
+  retaining a healthy link for 60 seconds. Use Disconnect to close it sooner;
+  check the physical device if needed.
 
 ## Built-in programs
 
@@ -102,17 +111,18 @@ The pattern engine runs in Home Assistant, not in the dashboard browser.
 It calculates complete three-channel commands at up to four frames per second
 and skips unchanged or missed frames (no catch-up bursts). The waveform is
 piecewise linear. The initial pilot accepts a maximum running duration of
-15–900 seconds (default 5 minutes in the card); it stops at the deadline
-and closes the connection, rather than waiting for the manual idle timer.
-The program starts only following an explicit Start action, never automatically
-after a connection loss or Home Assistant restart. Bluetooth errors end the
+15–900 seconds (default 5 minutes in the card); it sends all-off at the
+deadline and starts the same 60-second idle timer as Stop all or manual zero.
+The program starts only after Connect and an explicit Start action, never
+automatically after a connection loss or Home Assistant restart. Bluetooth errors end the
 program. No nonzero command is replayed or automatically retried after a write
 failure. Manual nonzero changes are rejected while a program is active;
 a manual zero request safely cancels the whole program.
 
 The `j_paean.start_program` action targets the J-Paean Program sensor and
 requires the preset ID, duration in seconds and all three individual limits.
-The sensor exposes the selected preset, running status and end time. The
+The sensor exposes connection state, readiness, selected preset, running
+status and end time. The
 card uses these same backend definitions for its graph. During a program
 the controller reports levels to Home Assistant at most approximately once
 a second, apart from normal connection/disconnection notifications. Home
@@ -124,7 +134,7 @@ controls accessible. Do not run unattended; the software duration is a
 command deadline, not hardware-enforced protection. The device provides no
 acknowledged actuator state, and physical stop time cannot be guaranteed
 if the radio link or process fails. Closing the dashboard does not stop
-a program; use Stop all or the physical control.
+a program; use Stop all, Disconnect or the physical control.
 
 ## Behaviour
 
@@ -132,44 +142,49 @@ a program; use Stop all or the physical control.
   Manual control does not use a repeating write loop; only explicitly started
   programs send timed level changes. The nRF Connect experiment confirmed that one command
   persisted until changed and that a normal disconnect stopped the device.
-- When a user requests a nonzero level, establish a BLE connection through
-  Home Assistant, check for the expected service/characteristic, send all-off,
-  then send the new complete three-channel command.
+- Connect establishes the BLE link through Home Assistant, checks for the
+  expected service/characteristic, sends all-off, then marks the session ready.
+  Number changes and program starts never acquire a connection, even if a
+  previous session timed out. Explicit Connect is required after each loss or
+  disconnect. Connect itself cannot start a program or restore prior levels.
 - Before connecting, wait briefly for a recent connectable advertisement
   if the cached advertisement is old or absent. Bluetooth connection setup
   may take longer than a normal slider update; acquisition has a 45-second
   upper bound. Logs include the connection reachability and write errors.
-- Superseded slider changes that have not started writing are skipped. A
-  more recent level received during connection establishment replaces the
-  older request, rather than activating at an obsolete level. Pending
-  requests invalidated by a connection failure or Stop all are never replayed.
+- Superseded slider changes within a connected session that have not begun
+  writing are skipped. Commands submitted during connection establishment,
+  disconnection or a stop transition are rejected, not queued for later.
+  Pending requests invalidated by a connection failure or Stop all are never
+  replayed.
 - Keep the connection while a channel has a nonzero commanded value.
-- Setting the last active channel to zero immediately writes an all-off
-  command. From v0.1.2, the BLE link remains open for up to 60 seconds
-  of all-zero commanded state, allowing the next explicit slider change to
-  use the existing connection. A nonzero command cancels the idle timeout;
-  a later return to all-zero starts a new 60-second timeout. No keepalive
-  or nonzero command is sent by the timer.
-- Stop all still sends zero and disconnects immediately, including during
-  the idle grace period. Failed writes and unexpected connection loss
-  retain the existing fail-closed behavior; unload/shutdown still stop
-  and disconnect. The grace period can occupy a Bluetooth proxy
-  connection slot and increase idle battery consumption.
+- A new connection begins all-zero with a 60-second idle timer.
+  Setting the final active channel to zero, pressing Stop all, or normal
+  program completion sends an all-off command and starts the same 60-second
+  timeout. Starting a program or setting a nonzero level cancels the timer.
+  Program cycles remain connected even if a frame happens to be all-zero.
+  No keepalive or nonzero command is sent by the timer.
+- Disconnect explicitly sends zero and closes the link immediately, including
+  during the idle grace period. Failed writes and unexpected connection loss
+  retain the fail-closed behavior; unload/shutdown still attempt an immediate
+  stop and disconnect. These are safety exceptions to the normal idle timeout.
+  The grace period can occupy a Bluetooth proxy connection slot and increase
+  idle battery consumption.
 - An all-off write has no device-level acknowledgement. If that write
   is lost, the physical device may not stop until the idle disconnect.
-  For a definitive stop, use Stop all and check the physical device;
+  To close the link immediately, use Disconnect and check the physical device;
   switch it off physically if needed.
 - Any detected unexpected disconnect clears all remembered channel levels.
   No background reconnection or restoration of active levels takes place.
-  A new, explicit command is necessary to activate the device again.
+  A new explicit Connect followed by an explicit level or Start request is
+  necessary to activate the device again.
 - On unload/shutdown, zero and disconnect are attempted. A failed write
   triggers a disconnect attempt; the integration never automatically retries
   an activation command. If the connection cannot be closed, the displayed
   command state becomes unknown and further activation is blocked until
-  Stop all succeeds.
+  Disconnect succeeds.
 - State is optimistic: the peripheral did not send state feedback during
   the captures. A successful Write Without Response is not a physical
-  confirmation. Stop all controls only a connection owned by this integration;
+  confirmation. Stop all and Disconnect control only a connection owned by this integration;
   it can't stop an independent app that has taken ownership.
 - A clean disconnect stopping the device does not prove that every possible
   radio, proxy, process or power failure stops it instantly; detection of
@@ -198,7 +213,7 @@ source and asks the user to select/confirm their discovered device.
 
 ## Remove / roll back
 
-First press Stop all and verify the physical device is stopped. Delete the
+First press Disconnect and verify the physical device is stopped. Delete the
 J-Paean config entry in Devices & services, remove only
 `/config/custom_components/j_paean/`, then restart Home Assistant. Retain the
 archive to reinstall if desired. No other integrations or configuration
@@ -214,13 +229,13 @@ For the dependency-free JavaScript mocked-DOM behavior tests, with Node.js:
 
 The dependency-free protocol and state machine tests cover captured packet
 boundaries, level validation, distinct channel updates, no repeated writes,
+explicit acquisition, rejection of disconnected and connecting commands,
 60-second idle connection release, idle timeout cancellation and renewal,
-disconnection, errors, stop during connect and
-shutdown, superseded requests during connection, and no replay after
-connection failure, preset interpolation and limits, program completion, stop
-during connection, manual override protection and program connection loss.
+immediate explicit disconnect, shutdown, canceled stop callers, no replay
+after connection loss, preset interpolation and limits, program completion
+and stop retaining the session, manual override protection and program loss.
 JavaScript behavior tests cover the card's manual command, graph data, program
-limits, start and stop requests using mocked HA entities. Syntax checks were
+limits, connect/disconnect readiness, start and stop requests using mocked HA entities. Syntax checks were
 also run over the HA-facing Python and JavaScript modules.
 The latest config flow, Bluetooth API behavior and physical operation still
 need verification on the target (Core 2026.12.4 at development time).

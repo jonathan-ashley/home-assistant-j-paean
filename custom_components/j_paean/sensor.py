@@ -32,6 +32,8 @@ class ProgramSensor(JPaeanEntity, SensorEntity):
         run = controller.program
         attrs = {
             "connected": controller.connected,
+            "connection_state": controller.connection_state,
+            "ready": controller.ready,
             "presets": PRESETS,
             "minimum_duration_seconds": MIN_DURATION_SECONDS,
             "maximum_duration_seconds": MAX_DURATION_SECONDS,

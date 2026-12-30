@@ -25,6 +25,11 @@ class ChannelNumber(JPaeanEntity, NumberEntity):
         self.channel = channel
 
     @property
+    def available(self) -> bool:
+        # Discovery/advertising is not an active command session.
+        return self.runtime.controller.ready
+
+    @property
     def native_value(self):
         levels = self.runtime.controller.levels
         return None if levels is None else levels[self.channel]

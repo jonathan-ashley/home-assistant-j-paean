@@ -40,19 +40,55 @@ assert.ok(Card);
 const calls = [];
 const hass = {
   states: {
-    "sensor.j_paean_program": {state:"idle", attributes:{presets,connected:true}},
-    "button.j_paean_stop_all": {state:"unknown",attributes:{}},
+    "sensor.j_paean_program": {state:"idle", attributes:{presets,connected:false,connection_state:"disconnected",ready:false}},
+    "button.j_paean_connect": {state:"unknown",attributes:{}},
+    "button.j_paean_disconnect": {state:"unavailable",attributes:{}},
+    "button.j_paean_stop_all": {state:"unavailable",attributes:{}},
   },
   callService: async (...args) => { calls.push(args); },
 };
-for (let i=1;i<=3;i++) hass.states["number.j_paean_channel_"+i]={state:"0",attributes:{}};
+for (let i=1;i<=3;i++) hass.states["number.j_paean_channel_"+i]={state:"unavailable",attributes:{}};
+function connection(state) {
+  const ready = state === "connected";
+  const connected = ready || state === "stopping";
+  hass.states["sensor.j_paean_program"].attributes = {
+    ...hass.states["sensor.j_paean_program"].attributes,
+    connection_state:state,connected,ready,
+  };
+  hass.states["button.j_paean_connect"].state = state === "disconnected" ? "unknown" : "unavailable";
+  hass.states["button.j_paean_disconnect"].state = ["connecting","connected","stopping","error"].includes(state) ? "unknown" : "unavailable";
+  hass.states["button.j_paean_stop_all"].state = ready ? "unknown" : "unavailable";
+  for (let i=1;i<=3;i++) hass.states["number.j_paean_channel_"+i].state=ready?"0":"unavailable";
+}
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 (async()=>{
   const card=new Card();
   card.setConfig({});
   card.hass=hass;
+  assert.equal(card.$("connect").disabled,false);
+  assert.equal(card.$("disconnect").disabled,true);
+  assert.equal(card.$("stop").disabled,true);
+  assert.equal(card.$("slider0").disabled,true);
+  assert.equal(card.$("programTab").disabled,true);
+  assert.equal(card.$("start").disabled,true);
+  await card._manual(0,42);
+  await card._start();
+  assert.equal(calls.length,0,"Disconnected commands must not be sent");
+  await card.$("connect").onclick();
+  assert.equal(calls[0][2].entity_id,"button.j_paean_connect");
+  assert.equal(card.$("slider0").disabled,true,"Connect request alone does not establish readiness");
+  connection("connecting");
+  card.hass=hass;
+  assert.equal(card.$("disconnect").disabled,false);
+  assert.equal(card.$("slider0").disabled,true);
+  connection("connected");
+  card.hass=hass;
   assert.equal(card.$("stop").disabled,false,"An unpressed button must remain usable");
+  assert.equal(card.$("connect").disabled,true);
+  assert.equal(card.$("disconnect").disabled,false);
+  assert.equal(card.$("slider0").disabled,false);
   assert.equal(card.$("slider0").value,"0");
+  calls.length=0;
   card.$("slider0").value="42";
   card.$("slider0").oninput();
   assert.equal(calls.length,0,"Manual drag must not send until release");
@@ -80,7 +116,7 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
   assert.equal(calls[1][2].duration_seconds,300);
   assert.equal(calls[1][3].entity_id,"sensor.j_paean_program");
   hass.states["sensor.j_paean_program"]={state:"running",attributes:{
-    presets,connected:true,preset:"rolling",limits:[12,0,20],duration_seconds:300,
+    presets,connected:true,connection_state:"connected",ready:true,preset:"rolling",limits:[12,0,20],duration_seconds:300,
     started_at:Date.now()/1000-1,ends_at:Date.now()/1000+299,
   }};
   hass.states["number.j_paean_channel_1"].state="6";
@@ -96,5 +132,44 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
   assert.equal(calls[2][0],"button");
   assert.equal(calls[2][1],"press");
   assert.equal(calls[2][2].entity_id,"button.j_paean_stop_all");
+  hass.states["sensor.j_paean_program"].state="idle";
+  connection("connected");
+  card.hass=hass;
+  assert.equal(card.$("disconnect").disabled,false);
+  assert.equal(card.$("slider0").disabled,false,"A normal Stop must leave the connection usable");
+  await card.$("disconnect").onclick();
+  assert.equal(calls[3][2].entity_id,"button.j_paean_disconnect");
+  connection("disconnected");
+  card.hass=hass;
+  assert.equal(card.$("connect").disabled,false);
+  assert.equal(card.$("disconnect").disabled,true);
+  assert.equal(card.$("slider0").disabled,true);
+  assert.equal(card.$("start").disabled,true);
+  assert.equal(card.$("stop").disabled,true);
+  assert.equal(card.$("manualTab").disabled,true);
+  assert.equal(card.$("programTab").disabled,true);
+  await card._manual(0,75);
+  assert.equal(calls.length,4,"No implicit connection from manual controls");
+
+  // Connect pending: keep level controls locked, allow explicit Disconnect.
+  let finishConnect;
+  hass.callService=async (...args)=>{
+    calls.push(args);
+    if (args[2]?.entity_id==="button.j_paean_connect")
+      await new Promise(resolve=>{finishConnect=resolve;});
+  };
+  const pending=card.$("connect").onclick();
+  await tick();
+  connection("connecting");
+  card.hass=hass;
+  assert.equal(card.$("disconnect").disabled,false);
+  assert.equal(card.$("slider0").disabled,true);
+  await card.$("disconnect").onclick();
+  connection("disconnected");
+  card.hass=hass;
+  finishConnect();
+  await pending;
+  assert.equal(card.$("slider0").disabled,true);
+  assert.equal(card.$("connect").disabled,false);
   console.log("Card behavior tests passed");
 })().catch(e=>{ console.error(e);process.exitCode=1; });

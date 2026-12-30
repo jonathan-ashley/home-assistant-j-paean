@@ -39,7 +39,10 @@ class Controller:
         self._idle_disconnect_seconds = idle_disconnect_seconds
         self._idle_timer: asyncio.TimerHandle | None = None
         self._idle_token = 0
-        self._idle_closing_client: Client | None = None
+        self._connecting = False
+        self._closing_transport = False
+        self._stop_requests = 0
+        self._disconnect_requests = 0
         self._fault = False
         self._closed = False
         self.program: ProgramRun | None = None
@@ -51,20 +54,93 @@ class Controller:
     def connected(self) -> bool:
         return self._client is not None and self._client.is_connected
 
+    @property
+    def connection_state(self) -> str:
+        """Distinguish owned, initialized links from advertisements and transitions."""
+        if self._disconnect_requests or self._closing_transport:
+            return "disconnecting"
+        if self._connecting:
+            return "connecting"
+        if self._fault and self.connected:
+            return "error"
+        if self._stop_requests:
+            return "stopping"
+        if self.connected and not self._closed:
+            return "connected"
+        return "disconnected"
+
+    @property
+    def ready(self) -> bool:
+        return self.connection_state == "connected"
+
+    def _require_ready(self) -> None:
+        if not self.ready:
+            raise ControlError("Device is not connected and ready; press Connect first")
+
     def disconnected(self, client: Client) -> None:
-        """Called by BLE on the event loop; ignore stale client callbacks."""
+        """Invalidate every command from the old session, including idle closes."""
         if client is self._client:
             self._client = None
             self._cancel_idle_disconnect()
-            # A clean, intentional idle close does not invalidate a fresh
-            # command that arrives while the close is in progress.
-            if client is not self._idle_closing_client:
-                self._epoch += 1
+            self._epoch += 1
             self._fault = False
             self.levels = OFF
-            if self.program is not None and not self.program.stop.is_set():
-                self.program_error = "Bluetooth connection lost; program ended"
+            if self.program is not None:
+                if not self.program.stop.is_set():
+                    self.program_error = "Bluetooth connection lost; program ended"
                 self.program.stop.set()
+                # The old worker must not clean up a subsequently connected
+                # session. The disconnect itself already ended this session.
+                self.program = None
+            self._changed()
+
+    async def connect(self) -> None:
+        """Only this explicit action may acquire a BLE link."""
+        if self._closed:
+            raise ControlError("Integration is shutting down")
+        if self.ready:
+            return
+        if self.connection_state != "disconnected":
+            raise ControlError("Connection is changing or needs Disconnect first")
+        if self._client is not None and not self.connected:
+            self.disconnected(self._client)
+        self._connecting = True
+        self._epoch += 1
+        epoch = self._epoch
+        self._changed()
+        try:
+            async with self._lock:
+                if epoch != self._epoch or self._closed:
+                    return
+                try:
+                    async with asyncio.timeout(45):
+                        client = await self._connect(self.disconnected)
+                    self._client = client
+                    if epoch != self._epoch or self._closed:
+                        # Disconnect was requested during acquisition. Never
+                        # publish readiness or accept an activation command.
+                        if not self._disconnect_requests:
+                            await self._disconnect()
+                        return
+                    await self._send(client, OFF)
+                    if epoch != self._epoch or self._closed:
+                        if not self._disconnect_requests:
+                            await self._disconnect()
+                        return
+                    self.levels = OFF
+                    self._fault = False
+                    self.program_error = None
+                    self._schedule_idle_disconnect(client, epoch)
+                except asyncio.CancelledError:
+                    await self._fail()
+                    raise
+                except Exception as exc:
+                    _LOGGER.warning("J-Paean connect failed", exc_info=True)
+                    await self._fail()
+                    self.program_error = "Bluetooth connect failed; check power and range"
+                    raise ControlError("Bluetooth connect failed; check power and range") from exc
+        finally:
+            self._connecting = False
             self._changed()
 
     def _check_epoch(self, epoch: int) -> None:
@@ -79,35 +155,32 @@ class Controller:
         if not client.is_connected:
             raise ControlError("Bluetooth connection was lost during the write")
 
-    async def _disconnect(self, *, idle: bool = False) -> bool:
-        """Release the connection; keep a failed client available for stop retry."""
+    async def _disconnect(self) -> bool:
+        """Release the link immediately; invalidate all commands from that link."""
         self._cancel_idle_disconnect()
-        client = self._client
-        idle_close = idle and client is not None and client.is_connected
-        if client is not None and client.is_connected:
-            if idle_close:
-                self._idle_closing_client = client
-            try:
-                async with asyncio.timeout(8):
-                    await client.disconnect()
-            except Exception:
-                _LOGGER.warning("Unable to close J-Paean Bluetooth connection", exc_info=True)
-            finally:
-                self._idle_closing_client = None
-        if client is not None and client.is_connected:
-            self._epoch += 1
-            self._fault = True
-            self.levels = None
-            self._changed()
-            return False
-        if self._client is client:
-            self._client = None
-        if not idle_close:
-            self._epoch += 1
-        self._fault = False
-        self.levels = OFF
+        self._epoch += 1
+        self._closing_transport = True
         self._changed()
-        return True
+        client = self._client
+        try:
+            if client is not None and client.is_connected:
+                try:
+                    async with asyncio.timeout(8):
+                        await client.disconnect()
+                except Exception:
+                    _LOGGER.warning("Unable to close J-Paean Bluetooth connection", exc_info=True)
+            if client is not None and client.is_connected:
+                self._fault = True
+                self.levels = None
+                return False
+            if self._client is client:
+                self._client = None
+            self._fault = False
+            self.levels = OFF
+            return True
+        finally:
+            self._closing_transport = False
+            self._changed()
 
     async def _fail(self) -> None:
         """Do not replay a failed command; try to stop by disconnecting."""
@@ -134,13 +207,13 @@ class Controller:
                 and self._client is client
                 and self._epoch == epoch
                 and self.levels == OFF
-                and not self._closed
-                and not self._fault
+                and self.program is None
+                and self.ready
             ):
-                if not await self._disconnect(idle=True):
-                    _LOGGER.warning(
-                        "J-Paean idle disconnect failed; use Stop all and check the device physically"
-                    )
+                if not await self._disconnect():
+                    self.program_error = "Idle disconnect failed; use Disconnect and check the device physically"
+                    self._changed()
+                    _LOGGER.warning("J-Paean idle disconnect failed; check the device physically")
 
     def _schedule_idle_disconnect(self, client: Client, epoch: int) -> None:
         self._cancel_idle_disconnect()
@@ -162,6 +235,7 @@ class Controller:
         if channel not in (0, 1, 2):
             raise ValueError("Invalid channel")
         value = validate_level(value)
+        self._require_ready()
         if self.program is not None:
             if value == 0:
                 # An external zero request must never be ignored during a program.
@@ -176,6 +250,7 @@ class Controller:
             if request != self._requests[channel]:
                 return
             self._check_epoch(epoch)
+            self._require_ready()
             if self.program is not None:
                 raise ControlError("Stop the running program before using manual controls")
             if self._fault:
@@ -190,33 +265,20 @@ class Controller:
             levels = tuple(target)
             if levels == self.levels:
                 return
-            phase = "write"
             try:
-                if not self.connected:
-                    phase = "connect"
-                    # Only a fresh explicit nonzero request may open a connection.
-                    async with asyncio.timeout(45):
-                        client = await self._connect(self.disconnected)
-                    self._client = client
-                    self._check_epoch(epoch)
-                    phase = "initial all-off write"
-                    # Start each new session with an explicit all-off command.
-                    await self._send(client, OFF)
-                    self._check_epoch(epoch)
-                    # An older slider position must not activate output after a
-                    # newer position arrived while Bluetooth was connecting.
-                    if request != self._requests[channel]:
-                        self._schedule_idle_disconnect(client, epoch)
-                        return
-                phase = "write"
                 client = self._client
                 if client is None:
                     raise ControlError("Bluetooth connection was lost")
-                self._check_epoch(epoch)
                 if levels != OFF:
                     self._cancel_idle_disconnect()
                 await self._send(client, levels)
-                self._check_epoch(epoch)
+                if epoch != self._epoch or self._closed:
+                    # A successful in-flight write may have been followed by
+                    # an explicit Stop or Disconnect. Its queued zero request
+                    # will finish without treating the normal stop as a fault.
+                    if self._stop_requests or self._disconnect_requests:
+                        return
+                    self._check_epoch(epoch)
                 self.levels = levels
                 self.program_error = None
                 self._changed()
@@ -226,11 +288,10 @@ class Controller:
                 await self._fail()
                 raise
             except Exception as exc:
-                _LOGGER.warning(
-                    "J-Paean %s failed (%s): %s",
-                    phase, type(exc).__name__, exc, exc_info=True,
-                )
+                _LOGGER.warning("J-Paean write failed", exc_info=True)
                 await self._fail()
+                self.program_error = "Command failed; check the device physically"
+                self._changed()
                 raise ControlError("Command failed; no automatic replay. Check the device and switch it off physically if needed.") from exc
 
     @property
@@ -253,9 +314,11 @@ class Controller:
     ) -> None:
         """Reserve a session only on an explicit, valid start while all-zero."""
         duration_seconds, limits = validate_program(preset, duration_seconds, limits)
+        self._require_ready()
         epoch = self._epoch
         async with self._lock:
             self._check_epoch(epoch)
+            self._require_ready()
             if self._fault or self.levels is None:
                 raise ControlError("Use Stop all before starting a program")
             if self.program is not None or self.levels != OFF:
@@ -283,15 +346,6 @@ class Controller:
                     return
                 if self._client is not None and not self.connected:
                     self.disconnected(self._client)
-                    return
-                if not self.connected:
-                    async with asyncio.timeout(45):
-                        client = await self._connect(self.disconnected)
-                    self._client = client
-                    if not self._program_current(run):
-                        return
-                    await self._send(client, OFF)
-                if not self._program_current(run):
                     return
                 if not self.connected:
                     raise ControlError("Bluetooth connection lost at program start")
@@ -336,18 +390,18 @@ class Controller:
         except Exception as exc:
             # A stop request made while connecting or writing is not a replay.
             if not run.stop.is_set():
-                error = "Program failed; use Stop all and check the device physically"
+                error = "Program failed; check the device physically before reconnecting"
                 _LOGGER.warning("J-Paean program failed", exc_info=True)
         finally:
             async with self._lock:
-                if self.program is run:
+                if self.program is run and not (self._stop_requests or self._disconnect_requests):
                     run.stop.set()
                     try:
                         if error:
                             self.program_error = error
                             await self._fail()
                         elif self.connected or self._fault:
-                            await self._stop_locked()
+                            await self._stop_locked(disconnect=False)
                     except ControlError:
                         self.program_error = "Program stop failed; switch off physically if needed"
                         _LOGGER.warning("J-Paean program stop failed", exc_info=True)
@@ -355,8 +409,8 @@ class Controller:
                         self.program = None
                         self._changed()
 
-    async def _stop_locked(self) -> None:
-        """The caller owns the transport lock and has invalidated activation."""
+    async def _stop_locked(self, *, disconnect: bool) -> None:
+        """Zero outputs now; a successful normal stop starts the idle grace."""
         error = None
         if self.connected:
             try:
@@ -367,33 +421,77 @@ class Controller:
             except asyncio.CancelledError:
                 await self._fail()
                 raise
-        if not await self._disconnect():
-            raise ControlError("Stop could not close the connection; switch off the device physically")
-        if error is not None:
-            raise ControlError("Stop write failed; the Bluetooth connection was closed. Check the device physically.") from error
+        # An unconfirmed/failed write is a fault, not a normal idle session.
+        if disconnect or error is not None or self._fault:
+            if not await self._disconnect():
+                raise ControlError("Could not close the connection; switch off the device physically")
+            if error is not None:
+                raise ControlError("Stop write failed; the Bluetooth connection was closed. Check the device physically.") from error
+        elif self.connected:
+            self.levels = OFF
+            self._schedule_idle_disconnect(self._client, self._epoch)
+            self._changed()
+        else:
+            self.levels = OFF
+            self._changed()
 
-    async def stop_all(self) -> None:
-        """Invalidate queued writes and programs, send zero, then disconnect."""
+    async def _finish_stop(self, *, disconnect: bool) -> None:
+        try:
+            async with self._lock:
+                if self.program is not None:
+                    self.program.stop.set()
+                try:
+                    await self._stop_locked(
+                        disconnect=disconnect or bool(self._disconnect_requests) or self._closed
+                    )
+                    self.program_error = None
+                except ControlError:
+                    self.program_error = "Stop failed; check the device physically"
+                    raise
+                finally:
+                    self.program = None
+        finally:
+            if disconnect:
+                self._disconnect_requests -= 1
+            else:
+                self._stop_requests -= 1
+            self._changed()
+
+    async def _request_stop(self, *, disconnect: bool) -> None:
+        # The stop is committed before waiting for the transport lock, and
+        # survives cancellation of a dashboard/service caller.
+        if disconnect:
+            self._disconnect_requests += 1
+        else:
+            self._stop_requests += 1
         self._epoch += 1
         self._cancel_idle_disconnect()
-        run = self.program
-        if run is not None:
-            run.stop.set()
-        async with self._lock:
-            # A newly queued program cannot start before a stop has completed.
-            if self.program is not None:
-                self.program.stop.set()
-            try:
-                await self._stop_locked()
-                self.program_error = None
-            except ControlError:
-                self.program_error = "Stop failed; check the device physically"
-                raise
-            finally:
-                self.program = None
-                self._changed()
+        if self.program is not None:
+            self.program.stop.set()
+        self._changed()
+        task = asyncio.create_task(self._finish_stop(disconnect=disconnect))
+        self._cleanup_tasks.add(task)
+
+        def completed(done: asyncio.Task) -> None:
+            self._cleanup_tasks.discard(done)
+            if not done.cancelled():
+                done.exception()  # consume failures even if the caller vanished
+
+        task.add_done_callback(completed)
+        await asyncio.shield(task)
+
+    async def stop_all(self) -> None:
+        """Stop output immediately, retaining a successful all-zero link for 60s."""
+        if self._stop_requests:
+            return
+        self._require_ready()
+        await self._request_stop(disconnect=False)
+
+    async def disconnect(self) -> None:
+        """Explicitly cancel operation, zero output and close the connection."""
+        await self._request_stop(disconnect=True)
 
     async def close(self) -> None:
-        """On shutdown or unload, cancel future control and try to stop."""
+        """Shutdown/unload explicitly closes rather than retaining a BLE link."""
         self._closed = True
-        await self.stop_all()
+        await self.disconnect()

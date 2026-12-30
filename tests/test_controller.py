@@ -77,10 +77,34 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
 
         self.controller = Controller(connect, changed)
 
-    async def test_idle_and_full_state(self):
+    async def asyncTearDown(self):
+        for client in self.clients:
+            client.fail_write = False
+            client.fail_disconnect = False
+        await self.controller.close()
+        tasks = list(self.controller._cleanup_tasks) + list(self.controller._program_tasks)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_only_explicit_connect_acquires_transport(self):
         c = self.controller
-        await c.set_level(0, 0)
+        self.assertEqual(c.connection_state, "disconnected")
+        for action in (c.set_level(0, 1), c.set_level(0, 0), c.start_program("pulse", 30, (5, 0, 0)), c.stop_all()):
+            with self.assertRaises(ControlError):
+                await action
         self.assertEqual(self.clients, [])
+        await c.connect()
+        self.assertTrue(c.ready)
+        self.assertEqual(c.connection_state, "connected")
+        self.assertEqual(self.clients[0].writes, [encode_command(OFF)])
+        await c.connect()
+        self.assertEqual(len(self.clients), 1)
+        self.assertEqual(self.clients[0].writes, [encode_command(OFF)])
+
+    async def test_idle_on_initial_connect_and_full_state(self):
+        c = self.controller
+        await c.connect()
+        self.assertIsNotNone(c._idle_timer)
         await c.set_level(0, 1)
         await c.set_level(1, 25)
         await c.set_level(2, 50)
@@ -93,54 +117,68 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.clients[0].writes), 4)
         await c.stop_all()
         self.assertEqual(self.clients[0].writes[-1], encode_command(OFF))
-        self.assertFalse(c.connected)
+        self.assertTrue(c.connected)
         self.assertEqual(c.levels, OFF)
+        self.assertIsNotNone(c._idle_timer)
 
     async def test_default_idle_timeout_is_60_seconds(self):
         c = self.controller
         self.assertEqual(IDLE_DISCONNECT_SECONDS, 60)
+        await c.connect()
+        initial_timer = c._idle_timer
+        self.assertAlmostEqual(initial_timer.when() - asyncio.get_running_loop().time(), 60, delta=0.5)
         await c.set_level(0, 1)
+        self.assertTrue(initial_timer.cancelled())
         await c.set_level(0, 0)
-        self.assertTrue(c.connected)
-        self.assertEqual(c.levels, OFF)
         timer = c._idle_timer
-        self.assertIsNotNone(timer)
-        self.assertAlmostEqual(
-            timer.when() - asyncio.get_running_loop().time(), 60, delta=0.5
-        )
-        # Repeating an already-zero command does not prolong the timeout.
+        self.assertAlmostEqual(timer.when() - asyncio.get_running_loop().time(), 60, delta=0.5)
         await c.set_level(0, 0)
         self.assertIs(c._idle_timer, timer)
         await c.stop_all()
-        self.assertFalse(c.connected)
+        self.assertTrue(c.connected)
         self.assertTrue(timer.cancelled())
+        self.assertAlmostEqual(c._idle_timer.when() - asyncio.get_running_loop().time(), 60, delta=0.5)
 
-    async def test_last_channel_off_writes_zero_and_releases_after_grace(self):
+    async def test_initial_connection_times_out_if_unused(self):
         c = self.controller
         c._idle_disconnect_seconds = 0.02
+        await c.connect()
+        client = self.clients[0]
+        await asyncio.wait_for(client.closed.wait(), 1)
+        self.assertFalse(c.connected)
+        self.assertEqual(client.writes, [encode_command(OFF)])
+        with self.assertRaises(ControlError):
+            await c.set_level(0, 1)
+        self.assertEqual(len(self.clients), 1)
+
+    async def test_last_channel_off_releases_only_after_grace(self):
+        c = self.controller
+        c._idle_disconnect_seconds = 0.02
+        await c.connect()
         await c.set_level(0, 1)
         await c.set_level(0, 0)
         self.assertTrue(c.connected)
         client = self.clients[0]
         writes = list(client.writes)
-        self.assertEqual(writes[-1], encode_command(OFF))
         await asyncio.wait_for(client.closed.wait(), 1)
         self.assertFalse(c.connected)
         self.assertEqual(c.levels, OFF)
         self.assertEqual(client.writes, writes)
+        with self.assertRaises(ControlError):
+            await c.set_level(1, 1)
+        await c.connect()
         await c.set_level(1, 1)
         self.assertEqual(len(self.clients), 2)
-        self.assertEqual(self.clients[1].writes, [
-            encode_command(OFF), encode_command((0, 1, 0))
-        ])
-        await c.close()
+        self.assertEqual(self.clients[1].writes, [encode_command(OFF), encode_command((0, 1, 0))])
 
-    async def test_resume_within_grace_reuses_connection_and_cancels_timer(self):
+    async def test_stop_grace_reuses_same_connection_for_next_command(self):
         c = self.controller
         c._idle_disconnect_seconds = 0.03
+        await c.connect()
         await c.set_level(0, 1)
-        await c.set_level(0, 0)
+        await c.stop_all()
         old_timer = c._idle_timer
+        self.assertTrue(c.connected)
         await c.set_level(1, 2)
         self.assertTrue(old_timer.cancelled())
         self.assertIsNone(c._idle_timer)
@@ -148,58 +186,61 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(c.connected)
         self.assertEqual(len(self.clients), 1)
         self.assertEqual(c.levels, (0, 2, 0))
-        self.assertEqual(self.clients[0].writes[-1], encode_command((0, 2, 0)))
-        # A subsequent all-zero transition gets a new full grace period.
-        await c.set_level(1, 0)
+        await c.stop_all()
         self.assertIsNot(c._idle_timer, old_timer)
         await asyncio.wait_for(self.clients[0].closed.wait(), 1)
-        self.assertFalse(c.connected)
 
-    async def test_explicit_stop_and_close_do_not_wait_for_idle_timeout(self):
+    async def test_explicit_disconnect_and_close_are_immediate(self):
         c = self.controller
+        await c.connect()
         await c.set_level(0, 1)
-        await c.set_level(0, 0)
-        timer = c._idle_timer
-        await c.stop_all()
-        self.assertTrue(timer.cancelled())
+        await c.disconnect()
         self.assertFalse(c.connected)
-        await c.set_level(0, 1)
-        await c.set_level(0, 0)
+        self.assertEqual(self.clients[0].writes[-1], encode_command(OFF))
+        await c.connect()
         timer = c._idle_timer
         await c.close()
         self.assertTrue(timer.cancelled())
         self.assertFalse(c.connected)
+        with self.assertRaises(ControlError):
+            await c.connect()
 
     async def test_nonzero_other_channel_prevents_idle_timeout(self):
         c = self.controller
+        await c.connect()
         await c.set_level(0, 1)
         await c.set_level(1, 1)
         await c.set_level(0, 0)
         self.assertIsNone(c._idle_timer)
         self.assertTrue(c.connected)
         self.assertEqual(c.levels, (0, 1, 0))
-        await c.close()
 
-    async def test_disconnect_during_grace_invalidates_timer_and_never_replays(self):
+    async def test_unexpected_disconnect_invalidates_timer_and_requires_connect(self):
         c = self.controller
         c._idle_disconnect_seconds = 0.03
-        await c.set_level(0, 1)
-        await c.set_level(0, 0)
-        old_timer = c._idle_timer
-        self.clients[0].lose_connection()
-        self.assertTrue(old_timer.cancelled())
+        await c.connect()
+        timer = c._idle_timer
+        old = self.clients[0]
+        old.lose_connection()
+        self.assertTrue(timer.cancelled())
         self.assertFalse(c.connected)
+        with self.assertRaises(ControlError):
+            await c.set_level(2, 1)
+        with self.assertRaises(ControlError):
+            await c.start_program("pulse", 30, (0, 0, 5))
+        self.assertEqual(len(self.clients), 1)
+        await c.connect()
         await c.set_level(2, 1)
+        old.disconnected(old)
         await asyncio.sleep(0.06)
         self.assertTrue(c.connected)
         self.assertEqual(c.levels, (0, 0, 1))
         self.assertEqual(len(self.clients), 2)
-        await c.close()
 
-    async def test_command_during_planned_idle_disconnect_starts_fresh_session(self):
+    async def test_command_during_idle_disconnect_is_rejected(self):
         c = self.controller
         c._idle_disconnect_seconds = 0.02
-        await c.set_level(0, 1)
+        await c.connect()
         client = self.clients[0]
         entered, release = asyncio.Event(), asyncio.Event()
         disconnect = client.disconnect
@@ -210,54 +251,39 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
             await disconnect()
 
         client.disconnect = delayed_disconnect
-        await c.set_level(0, 0)
         await asyncio.wait_for(entered.wait(), 1)
-        fresh = asyncio.create_task(c.set_level(2, 2))
-        await asyncio.sleep(0)
-        release.set()
-        await asyncio.wait_for(fresh, 1)
-        self.assertTrue(client.closed.is_set())
-        self.assertEqual(len(self.clients), 2)
-        self.assertEqual(self.clients[1].writes, [
-            encode_command(OFF), encode_command((0, 0, 2))
-        ])
-        await c.close()
+        self.assertEqual(c.connection_state, "disconnecting")
+        try:
+            with self.assertRaises(ControlError):
+                await c.set_level(2, 2)
+            with self.assertRaises(ControlError):
+                await c.connect()
+        finally:
+            release.set()
+        await asyncio.wait_for(client.closed.wait(), 1)
+        self.assertEqual(len(self.clients), 1)
+        self.assertEqual(c.levels, OFF)
 
-    async def test_failed_idle_disconnect_blocks_activation_until_stop(self):
+    async def test_failed_idle_disconnect_blocks_activation_until_explicit_disconnect(self):
         c = self.controller
         c._idle_disconnect_seconds = 0.01
-        await c.set_level(0, 1)
-        await c.set_level(0, 0)
-        client = self.clients[0]
-        client.fail_disconnect = True
+        await c.connect()
+        self.clients[0].fail_disconnect = True
         with self.assertLogs("j_paean.controller", level="WARNING"):
             await asyncio.sleep(0.06)
         self.assertIsNone(c.levels)
-        self.assertTrue(c.connected)
+        self.assertEqual(c.connection_state, "error")
         with self.assertRaises(ControlError):
             await c.set_level(2, 1)
-        client.fail_disconnect = False
-        await c.stop_all()
+        with self.assertRaises(ControlError):
+            await c.connect()
+        self.clients[0].fail_disconnect = False
+        await c.disconnect()
         self.assertFalse(c.connected)
-        self.assertEqual(c.levels, OFF)
 
-    async def test_unexpected_disconnect_resets_and_no_replay(self):
+    async def test_failed_write_disconnects_without_replay(self):
         c = self.controller
-        await c.set_level(0, 1)
-        await c.set_level(1, 2)
-        old = self.clients[0]
-        old.lose_connection()
-        self.assertEqual(c.levels, OFF)
-        self.assertFalse(c.connected)
-        await asyncio.sleep(0)
-        self.assertEqual(len(self.clients), 1)
-        await c.set_level(2, 1)
-        self.assertEqual(self.clients[1].writes, [encode_command(OFF), encode_command((0, 0, 1))])
-        old.disconnected(old)
-        self.assertEqual(c.levels, (0, 0, 1))
-
-    async def test_failed_write_disconnects_and_no_replay(self):
-        c = self.controller
+        await c.connect()
         await c.set_level(0, 1)
         self.clients[0].fail_write = True
         with self.assertRaises(ControlError):
@@ -266,57 +292,116 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(c.levels, OFF)
         self.assertEqual(len(self.clients), 1)
 
-    async def test_failed_stop_disconnect_blocks_nonzero_commands(self):
+    async def test_failed_stop_write_is_fault_not_grace(self):
         c = self.controller
+        await c.connect()
+        await c.set_level(0, 1)
+        self.clients[0].fail_write = True
+        with self.assertRaises(ControlError):
+            await c.stop_all()
+        self.assertFalse(c.connected)
+        self.assertIsNone(c._idle_timer)
+
+    async def test_failed_stop_and_disconnect_blocks_until_explicit_disconnect(self):
+        c = self.controller
+        await c.connect()
         await c.set_level(0, 1)
         self.clients[0].fail_write = True
         self.clients[0].fail_disconnect = True
         with self.assertRaises(ControlError):
             await c.stop_all()
         self.assertIsNone(c.levels)
+        self.assertEqual(c.connection_state, "error")
         with self.assertRaises(ControlError):
             await c.set_level(1, 1)
         self.clients[0].fail_disconnect = False
         self.clients[0].fail_write = False
-        await c.stop_all()
+        await c.disconnect()
         self.assertEqual(c.levels, OFF)
-
-    async def test_stop_invalidates_pending_connect(self):
-        entered = asyncio.Event()
-        release = asyncio.Event()
-        clients = []
-
-        async def delayed_connect(cb):
-            entered.set()
-            await release.wait()
-            client = FakeClient(cb)
-            clients.append(client)
-            return client
-
-        c = Controller(delayed_connect, lambda: None)
-        set_task = asyncio.create_task(c.set_level(0, 1))
-        await entered.wait()
-        stop_task = asyncio.create_task(c.stop_all())
-        await asyncio.sleep(0)
-        release.set()
-        with self.assertRaises(ControlError):
-            await set_task
-        await stop_task
-        self.assertEqual(clients[0].writes, [])
         self.assertFalse(c.connected)
-        self.assertEqual(c.levels, OFF)
 
-    async def test_slider_changes_during_connect_use_latest_only(self):
+    async def test_disconnect_during_pending_connect_disables_commands(self):
         entered, release = asyncio.Event(), asyncio.Event()
 
-        async def connect(cb):
+        async def delayed_connect(cb):
             entered.set()
             await release.wait()
             client = FakeClient(cb)
             self.clients.append(client)
             return client
 
-        c = Controller(connect, lambda: None)
+        c = self.controller = Controller(delayed_connect, lambda: None)
+        connect = asyncio.create_task(c.connect())
+        await entered.wait()
+        self.assertEqual(c.connection_state, "connecting")
+        with self.assertRaises(ControlError):
+            await c.set_level(0, 50)
+        with self.assertRaises(ControlError):
+            await c.start_program("pulse", 30, (10, 0, 0))
+        disconnect = asyncio.create_task(c.disconnect())
+        await asyncio.sleep(0)
+        self.assertEqual(c.connection_state, "disconnecting")
+        release.set()
+        await asyncio.gather(connect, disconnect)
+        self.assertTrue(all(p == encode_command(OFF) for p in self.clients[0].writes))
+        self.assertFalse(c.connected)
+
+    async def test_connect_failure_never_replays_rejected_commands(self):
+        attempts = 0
+
+        async def failed_connect(cb):
+            nonlocal attempts
+            attempts += 1
+            raise RuntimeError("simulated connection failure")
+
+        c = self.controller = Controller(failed_connect, lambda: None)
+        with self.assertRaises(ControlError):
+            await c.connect()
+        with self.assertRaises(ControlError):
+            await c.set_level(0, 50)
+        self.assertEqual(attempts, 1)
+        self.assertEqual(c.connection_state, "disconnected")
+
+    async def test_normal_stop_during_inflight_manual_write_keeps_link(self):
+        c = self.controller
+        await c.connect()
+        client = self.clients[0]
+        entered, release = asyncio.Event(), asyncio.Event()
+        write = client.write_gatt_char
+
+        async def delayed_write(characteristic, data, *, response):
+            if data != encode_command(OFF):
+                entered.set()
+                await release.wait()
+            await write(characteristic, data, response=response)
+
+        client.write_gatt_char = delayed_write
+        command = asyncio.create_task(c.set_level(0, 10))
+        await entered.wait()
+        stop = asyncio.create_task(c.stop_all())
+        await asyncio.sleep(0)
+        self.assertEqual(c.connection_state, "stopping")
+        release.set()
+        await asyncio.gather(command, stop)
+        self.assertTrue(c.connected)
+        self.assertEqual(c.levels, OFF)
+        self.assertEqual(client.writes[-1], encode_command(OFF))
+        self.assertIsNotNone(c._idle_timer)
+
+    async def test_stale_slider_requests_are_coalesced_within_connected_session(self):
+        c = self.controller
+        await c.connect()
+        client = self.clients[0]
+        entered, release = asyncio.Event(), asyncio.Event()
+        write = client.write_gatt_char
+
+        async def delayed_write(characteristic, data, *, response):
+            if data == encode_command((10, 0, 0)):
+                entered.set()
+                await release.wait()
+            await write(characteristic, data, response=response)
+
+        client.write_gatt_char = delayed_write
         first = asyncio.create_task(c.set_level(0, 10))
         await entered.wait()
         second = asyncio.create_task(c.set_level(0, 30))
@@ -326,70 +411,27 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         await asyncio.gather(first, second, third, other)
         self.assertEqual(c.levels, (45, 5, 0))
-        self.assertEqual(self.clients[0].writes, [
-            encode_command(OFF), encode_command((45, 0, 0)),
-            encode_command((45, 5, 0)),
+        self.assertEqual(client.writes, [
+            encode_command(OFF), encode_command((10, 0, 0)),
+            encode_command((45, 0, 0)), encode_command((45, 5, 0))
         ])
-        await c.close()
 
-    async def test_zero_during_connect_prevents_activation_and_closes_after_grace(self):
-        entered, release = asyncio.Event(), asyncio.Event()
-
-        async def connect(cb):
-            entered.set()
-            await release.wait()
-            client = FakeClient(cb)
-            self.clients.append(client)
-            return client
-
-        c = Controller(connect, lambda: None, idle_disconnect_seconds=0.02)
-        first = asyncio.create_task(c.set_level(0, 10))
-        await entered.wait()
-        zero = asyncio.create_task(c.set_level(0, 0))
-        await asyncio.sleep(0)
-        release.set()
-        await asyncio.gather(first, zero)
-        await asyncio.wait_for(self.clients[0].closed.wait(), 1)
-        self.assertEqual(self.clients[0].writes, [encode_command(OFF)])
-        self.assertFalse(c.connected)
-        self.assertEqual(c.levels, OFF)
-
-    async def test_connection_failure_invalidates_queued_levels_without_replay(self):
-        entered, release = asyncio.Event(), asyncio.Event()
-        attempts = 0
-
-        async def connect(cb):
-            nonlocal attempts
-            attempts += 1
-            entered.set()
-            await release.wait()
-            raise RuntimeError("simulated connection failure")
-
-        c = Controller(connect, lambda: None)
-        first = asyncio.create_task(c.set_level(0, 10))
-        await entered.wait()
-        second = asyncio.create_task(c.set_level(0, 30))
-        third = asyncio.create_task(c.set_level(0, 45))
-        await asyncio.sleep(0)
-        release.set()
-        with self.assertLogs("j_paean.controller", level="WARNING") as logs:
-            results = await asyncio.gather(first, second, third, return_exceptions=True)
-        self.assertIn("simulated connection failure", " ".join(logs.output))
-        self.assertIsInstance(results[0], ControlError)
-        self.assertIsNone(results[1])
-        self.assertIsInstance(results[2], ControlError)
-        self.assertEqual(attempts, 1)
-        self.assertFalse(c.connected)
-        self.assertEqual(c.levels, OFF)
-
-    async def test_close_blocks_activation(self):
+    async def test_cancelled_stop_caller_does_not_cancel_zero_request(self):
         c = self.controller
-        await c.set_level(2, 1)
-        await c.close()
+        await c.connect()
+        await c.set_level(0, 5)
+        async with c._lock:
+            stop = asyncio.create_task(c.stop_all())
+            await asyncio.sleep(0)
+            stop.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await stop
+        async with asyncio.timeout(1):
+            while c.connection_state == "stopping":
+                await asyncio.sleep(0.01)
         self.assertEqual(c.levels, OFF)
-        self.assertFalse(c.connected)
-        with self.assertRaises(ControlError):
-            await c.set_level(0, 1)
+        self.assertTrue(c.connected)
+        self.assertEqual(self.clients[0].writes[-1], encode_command(OFF))
 
 
 if __name__ == "__main__":

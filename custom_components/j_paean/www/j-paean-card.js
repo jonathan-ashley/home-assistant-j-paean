@@ -8,6 +8,8 @@ const DEFAULTS = {
   internal: "number.j_paean_channel_1",
   external: "number.j_paean_channel_2",
   thrusting: "number.j_paean_channel_3",
+  connect: "button.j_paean_connect",
+  disconnect: "button.j_paean_disconnect",
   stop: "button.j_paean_stop_all",
   program: "sensor.j_paean_program",
 };
@@ -32,6 +34,8 @@ class JPaeanControlCard extends HTMLElement {
     this._preset = "";
     this._duration = 300;
     this._starting = false;
+    this._connectingRequest = false;
+    this._disconnectingRequest = false;
     this._stopping = false;
     this._stopRequested = false;
     this._error = "";
@@ -44,7 +48,7 @@ class JPaeanControlCard extends HTMLElement {
 
   setConfig(config) {
     this._config = { ...DEFAULTS, ...config };
-    for (const key of [...KEYS, "stop", "program"]) {
+    for (const key of [...KEYS, "connect", "disconnect", "stop", "program"]) {
       if (typeof this._config[key] !== "string" || !this._config[key].includes(".")) {
         throw new Error("Configure the J-Paean " + key + " entity");
       }
@@ -81,6 +85,10 @@ class JPaeanControlCard extends HTMLElement {
         .status i { display:block; width:8px; height:8px; border-radius:50%; background:var(--secondary-text-color,#88939e); }
         .status.connected i { background:#219eaa; }
         .status.error i { background:var(--error-color,#bd3838); }
+        .connection-controls { display:flex; gap:10px; margin-bottom:14px; }
+        .connection-controls button { border-radius:10px; padding:10px 12px; flex:1; font-size:14px; font-weight:600; display:flex; align-items:center; justify-content:center; gap:7px; }
+        .connect-btn { background:var(--primary-color,#039be5); color:var(--text-primary-color,#fff); }
+        .disconnect-btn { border:1px solid var(--divider-color,#d5dbe2); background:transparent; }
         .tabs { display:flex; background:var(--secondary-background-color,#edf0f4); border-radius:12px; padding:3px; gap:3px; }
         button, select, input { font:inherit; }
         button { cursor:pointer; color:var(--primary-text-color); border:0; }
@@ -132,6 +140,10 @@ class JPaeanControlCard extends HTMLElement {
       </style>
       <ha-card>
         <div class="heading"><h2>J-Paean</h2><div class="status"><i></i><span id="status">Loading</span></div></div>
+        <div class="connection-controls">
+          <button class="connect-btn" id="connect"><ha-icon icon="mdi:bluetooth-connect"></ha-icon>Connect</button>
+          <button class="disconnect-btn" id="disconnect"><ha-icon icon="mdi:bluetooth-off"></ha-icon>Disconnect</button>
+        </div>
         <div class="tabs" role="tablist" aria-label="Control mode">
           <button class="tab" id="manualTab" role="tab" aria-selected="true">Manual</button>
           <button class="tab" id="programTab" role="tab" aria-selected="false">Programs</button>
@@ -183,6 +195,8 @@ class JPaeanControlCard extends HTMLElement {
     this.$("duration").onchange = (e) => { this._duration = Number(e.target.value); this._update(); };
     this.$("start").onclick = () => this._start();
     this.$("stop").onclick = () => this._stop();
+    this.$("connect").onclick = () => this._connectDevice();
+    this.$("disconnect").onclick = () => this._disconnectDevice();
     KEYS.forEach((_, i) => {
       const slider = this.$("slider" + i);
       slider.oninput = () => {
@@ -204,7 +218,21 @@ class JPaeanControlCard extends HTMLElement {
   }
 
   _state(key) { return this._hass?.states?.[this._config?.[key]]; }
+  _connection() {
+    const attrs = this._state("program")?.attributes || {};
+    return attrs.connection_state || "disconnected";
+  }
+  _ready() {
+    return this._connection() === "connected" &&
+      this._state("program")?.attributes?.ready === true &&
+      !this._connectingRequest && !this._disconnectingRequest && !this._stopping;
+  }
+  _buttonReady(key) {
+    const state = this._state(key);
+    return !!state && state.state !== "unavailable";
+  }
   _switchMode(mode) {
+    if (!this._ready()) return;
     this._mode = mode;
     this._editing.clear();
     this._update();
@@ -223,26 +251,42 @@ class JPaeanControlCard extends HTMLElement {
     const program = this._state("program");
     const attrs = program?.attributes || {};
     const active = activeState(program?.state);
-    const ready = KEYS.every(key => usable(this._state(key)));
-    const levels = KEYS.map(key=>usable(this._state(key)) ? clamp(this._state(key).state) : null);
+    const connection = this._connection();
+    const connectedReady = this._ready();
+    const ready = connectedReady && KEYS.every(key => usable(this._state(key)));
+    const levels = KEYS.map(key=>ready && usable(this._state(key)) ? clamp(this._state(key).state) : null);
+    if (!connectedReady) {
+      this._editing.clear();
+      this._pending.clear();
+    }
     const allZero = levels.every(n => n === 0);
     const patterns = attrs.presets || {};
     const hasPatterns = Object.keys(patterns).length > 0;
     if (active && !this._wasActive) this._mode = "program";
     this._wasActive = active;
     const inProgram = this._mode === "program";
-    const status = program?.state === "error" ? "Check device" :
-      program?.state === "starting" ? "Connecting" : active ? "Program running" :
-      attrs.connected ? "Connected" : ready ? "Ready" : "Unavailable";
+    const status = this._disconnectingRequest || connection === "disconnecting" ? "Disconnecting" :
+      this._connectingRequest || connection === "connecting" ? "Connecting" :
+      connection === "stopping" || this._stopping ? "Stopping" :
+      connection === "error" ? "Check device" :
+      connectedReady && active ? "Program running" :
+      connectedReady ? "Connected" : "Disconnected";
     this.$("status").textContent = status;
     this.$("status").parentElement.className = "status" +
-      (program?.state === "error" ? " error" : attrs.connected ? " connected" : "");
+      (connection === "error" || program?.state === "error" ? " error" : connectedReady ? " connected" : "");
+    this.$("connect").disabled = this._connectingRequest || this._disconnectingRequest ||
+      connection !== "disconnected" || !this._buttonReady("connect");
+    this.$("disconnect").disabled = this._disconnectingRequest ||
+      (!this._connectingRequest && !["connecting","connected","stopping","error"].includes(connection)) ||
+      (!this._connectingRequest && !this._buttonReady("disconnect"));
+    this.$("manualTab").disabled = !connectedReady;
+    this.$("programTab").disabled = !connectedReady;
     this.$("manualTab").setAttribute("aria-selected", String(!inProgram));
     this.$("programTab").setAttribute("aria-selected", String(inProgram));
     this.$("programPanel").hidden = !inProgram;
     this.$("start").hidden = !inProgram;
-    this.$("stop").disabled = this._stopping || !this._state("stop") || this._state("stop").state === "unavailable";
-    const locked = active || this._starting || this._stopping;
+    this.$("stop").disabled = !connectedReady || !this._buttonReady("stop");
+    const locked = !connectedReady || active || this._starting || this._stopping;
     const choice = this.$("preset");
     const signature = JSON.stringify(Object.keys(patterns));
     if (signature !== this._patternSignature) {
@@ -280,6 +324,13 @@ class JPaeanControlCard extends HTMLElement {
       this._draw(patterns[displayedPreset]);
     } else {
       this.$("hint").textContent = active ? "Press Stop all before manual control." : "Release a slider to apply its level.";
+    }
+    if (!connectedReady) {
+      this.$("hint").textContent = connection === "connecting" || this._connectingRequest ?
+        "Connecting. Disconnect cancels the request." : connection === "disconnecting" || this._disconnectingRequest ?
+        "Closing Bluetooth connection." : connection === "stopping" || this._stopping ?
+        "Stopping output; the connection remains open." : connection === "error" ?
+        "Use Disconnect and check the device physically." : "Press Connect to enable controls.";
     }
     const error = this._error || attrs.error || (!hasPatterns && inProgram ? "Program sensor missing; check the card configuration." : "");
     this.$("error").hidden = !error;
@@ -329,7 +380,7 @@ class JPaeanControlCard extends HTMLElement {
   }
 
   async _manual(index, value) {
-    if (!this._config || this._stopping || this._starting || activeState(this._state("program")?.state)) {
+    if (!this._config || !this._ready() || this._starting || activeState(this._state("program")?.state)) {
       this._update(); return;
     }
     const token = ++this._serial;
@@ -348,7 +399,7 @@ class JPaeanControlCard extends HTMLElement {
   }
 
   async _start() {
-    if (this.$("start").disabled || this._starting) return;
+    if (this.$("start").disabled || !this._ready() || this._starting) return;
     this._starting = true;
     this._stopRequested = false;
     this._error = "";
@@ -359,11 +410,44 @@ class JPaeanControlCard extends HTMLElement {
         internal_limit: this._limits[0], external_limit: this._limits[1], thrusting_limit: this._limits[2],
       }, { entity_id: this._config.program });
       // Stop may have been pressed while the start request was being accepted.
-      if (this._stopRequested) await this._pressStop();
+      if (this._stopRequested && this._ready() && !this._disconnectingRequest) await this._pressStop();
     } catch (err) {
       this._error = err?.message || "Program could not start";
     } finally {
       this._starting = false;
+      this._update();
+    }
+  }
+
+  async _connectDevice() {
+    if (!this._config || !this._hass || this.$("connect").disabled) return;
+    this._connectingRequest = true;
+    this._error = "";
+    this._update();
+    try {
+      await this._hass.callService("button", "press", { entity_id: this._config.connect });
+    } catch (err) {
+      if (!this._disconnectingRequest) this._error = err?.message || "Connect failed";
+    } finally {
+      this._connectingRequest = false;
+      this._update();
+    }
+  }
+
+  async _disconnectDevice() {
+    if (!this._config || !this._hass || this.$("disconnect").disabled) return;
+    this._disconnectingRequest = true;
+    this._stopRequested = true;
+    this._error = "";
+    this._editing.clear();
+    this._pending.clear();
+    this._update();
+    try {
+      await this._hass.callService("button", "press", { entity_id: this._config.disconnect });
+    } catch (err) {
+      this._error = err?.message || "Disconnect failed; check the device physically";
+    } finally {
+      this._disconnectingRequest = false;
       this._update();
     }
   }
@@ -373,7 +457,7 @@ class JPaeanControlCard extends HTMLElement {
   }
 
   async _stop() {
-    if (this._stopping || !this._config || !this._hass) return;
+    if (this._stopping || !this._config || !this._hass || !this._ready()) return;
     this._stopRequested = true;
     this._stopping = true;
     this._error = "";
