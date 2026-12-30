@@ -1,10 +1,28 @@
-# J-Paean · Home Assistant custom integration (v0.1.0 pilot)
+# J-Paean · Home Assistant custom integration
 
-Local Bluetooth control for the J-Paean device used with JoyHub. This version
-is a development candidate, tested with captured packet data and simulated
-connections, not yet tested inside a running Home Assistant instance.
+Local Bluetooth control for the J-Paean device used with JoyHub. This is an experimental integration. The initial pilot has been run in Home
+Assistant; the v0.1.1 reliability changes have passed simulated transport
+tests but still require hardware verification.
 
-## Install
+## Install with Home Assistant Marketplace (2026.11+)
+
+1. In Home Assistant, open **Settings → Marketplace** and complete its
+   first-run setup and GitHub connection if prompted.
+2. Use [Open in Marketplace](https://my.home-assistant.io/redirect/marketplace_repository/?owner=jonathan-ashley&repository=home-assistant-j-paean&category=integration),
+   or add `https://github.com/jonathan-ashley/home-assistant-j-paean` as a
+   custom repository with category **Integration**.
+3. Stop the device physically before installing/updating. Install the
+   integration, then restart Home Assistant when prompted.
+4. If upgrading a manual pilot install, keep the existing config entry:
+   no re-discovery is required. The three entities retain their unique IDs.
+5. Future updates can be installed via **Settings → Updates**. During the
+   pilot, Marketplace tracks the default branch until GitHub releases exist.
+   Check the installed manifest version after updating.
+
+Only Home Assistant Core 2026.12.4 has been used for the initial pilot;
+the minimum declared Marketplace version is 2026.12.0.
+
+## Manual installation and first-time setup
 
 1. Extract this archive. Copy the entire `custom_components/j_paean/` folder
    into the Home Assistant configuration directory, so the manifest is located
@@ -18,14 +36,14 @@ connections, not yet tested inside a running Home Assistant instance.
    or choose **Add integration → J-Paean**. Confirm the correct advertised
    Bluetooth address. Discovery does not activate output.
 5. Open the new device in Home Assistant. It has three Number entities
-   (Channel 1–3, 0–100%) and a Stop all button. No dashboard changes are made.
+   (Internal Vibration, External Vibration, Thrusting; 0–100%) and a Stop all button. No dashboard changes are made.
 6. Test each channel separately at **1%**, then set it to **0%** or press
    Stop all. Check actual physical behaviour. Test combined low levels only
    after all three individual channels are verified.
 
 A connectable Home Assistant Bluetooth adapter must be in range. Home
 Assistant's Bluetooth routing also supports compatible active Bluetooth
-proxies; proxy operation has not been tested with this device. If discovery
+proxies; the initial pilot was tested through a proxy, with some connection failures. If discovery
 fails, move the device closer to a connectable adapter, ensure it is
 advertising, and consult the Bluetooth integration and system logs.
 
@@ -37,6 +55,14 @@ advertising, and consult the Bluetooth integration and system logs.
 - When a user requests a nonzero level, establish a BLE connection through
   Home Assistant, check for the expected service/characteristic, send all-off,
   then send the new complete three-channel command.
+- Before connecting, wait briefly for a recent connectable advertisement
+  if the cached advertisement is old or absent. Bluetooth connection setup
+  may take longer than a normal slider update; acquisition has a 45-second
+  upper bound. Logs include the connection reachability and write errors.
+- Superseded slider changes that have not started writing are skipped. A
+  more recent level received during connection establishment replaces the
+  older request, rather than activating at an obsolete level. Pending
+  requests invalidated by a connection failure or Stop all are never replayed.
 - Keep the connection while a channel has a nonzero commanded value.
 - Setting the last active channel to zero or pressing Stop all writes zero
   to all channels and disconnects, freeing the Bluetooth connection.
@@ -93,9 +119,12 @@ Run locally, using Python 3.12 or later:
 The dependency-free protocol and state machine tests cover captured packet
 boundaries, level validation, distinct channel updates, no repeated writes,
 idle connection release, disconnection, errors, stop during connect and
-shutdown. Syntax checks were also run over the HA-facing Python modules.
-Actual config flow, HA API integration, BLE transport and hardware validation
-are still required on the target (Core 2026.12.4 at development time).
+shutdown, superseded requests during connection, and no replay after
+connection failure. Syntax checks were also run over the HA-facing Python modules.
+The v0.1.1 config flow, Bluetooth API behavior and physical operation still
+need verification on the target (Core 2026.12.4 at development time).
+If errors occur, look for J-Paean messages in system logs; redact addresses
+and scanner names before sharing logs publicly.
 
 References:
 - https://contributors.home-assistant.io/core/integrations/bluetooth/

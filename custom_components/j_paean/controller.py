@@ -31,6 +31,8 @@ class Controller:
         self._lock = asyncio.Lock()
         self._client: Client | None = None
         self._epoch = 0
+        self._requests = [0, 0, 0]
+        self._cleanup_tasks: set[asyncio.Task] = set()
         self._fault = False
         self._closed = False
         self.levels: tuple[int, int, int] | None = OFF
@@ -90,12 +92,29 @@ class Controller:
         self._changed()
         await self._disconnect()
 
+    async def _release_unused_connection(self, client: Client, epoch: int) -> None:
+        """Run after queued requests; close a newly opened but unused session."""
+        async with self._lock:
+            if self._client is client and self._epoch == epoch and self.levels == OFF:
+                if not await self._disconnect():
+                    _LOGGER.warning("Unable to release unused J-Paean connection; use Stop all")
+
+    def _schedule_unused_release(self, client: Client, epoch: int) -> None:
+        task = asyncio.create_task(self._release_unused_connection(client, epoch))
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
+
     async def set_level(self, channel: int, value: float) -> None:
         if channel not in (0, 1, 2):
             raise ValueError("Invalid channel")
         value = validate_level(value)
         epoch = self._epoch
+        self._requests[channel] += 1
+        request = self._requests[channel]
         async with self._lock:
+            # Ignore superseded requests that have not written anything yet.
+            if request != self._requests[channel]:
+                return
             self._check_epoch(epoch)
             if self._fault:
                 raise ControlError("Previous command failed; use Stop all before continuing")
@@ -109,16 +128,25 @@ class Controller:
             levels = tuple(target)
             if levels == self.levels:
                 return
+            phase = "write"
             try:
                 if not self.connected:
+                    phase = "connect"
                     # Only a fresh explicit nonzero request may open a connection.
-                    async with asyncio.timeout(25):
+                    async with asyncio.timeout(45):
                         client = await self._connect(self.disconnected)
                     self._client = client
                     self._check_epoch(epoch)
+                    phase = "initial all-off write"
                     # Start each new session with an explicit all-off command.
                     await self._send(client, OFF)
                     self._check_epoch(epoch)
+                    # An older slider position must not activate output after a
+                    # newer position arrived while Bluetooth was connecting.
+                    if request != self._requests[channel]:
+                        self._schedule_unused_release(client, epoch)
+                        return
+                phase = "write"
                 client = self._client
                 if client is None:
                     raise ControlError("Bluetooth connection was lost")
@@ -127,12 +155,17 @@ class Controller:
                 self._check_epoch(epoch)
                 self.levels = levels
                 self._changed()
+                phase = "disconnect"
                 if levels == OFF and not await self._disconnect():
                     raise ControlError("Unable to close the Bluetooth connection; switch off physically")
             except asyncio.CancelledError:
                 await self._fail()
                 raise
             except Exception as exc:
+                _LOGGER.warning(
+                    "J-Paean %s failed (%s): %s",
+                    phase, type(exc).__name__, exc, exc_info=True,
+                )
                 await self._fail()
                 raise ControlError("Command failed; no automatic replay. Check the device and switch it off physically if needed.") from exc
 
@@ -146,6 +179,7 @@ class Controller:
                     await self._send(self._client, OFF)
                 except Exception as exc:
                     error = exc
+                    _LOGGER.warning("J-Paean stop write failed", exc_info=True)
                 except asyncio.CancelledError:
                     await self._fail()
                     raise

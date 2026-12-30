@@ -3,6 +3,7 @@ from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.const import PERCENTAGE
 from homeassistant.exceptions import HomeAssistantError
 
+from .const import CHANNEL_NAMES
 from .controller import ControlError
 from .entity import JPaeanEntity
 
@@ -20,7 +21,7 @@ class ChannelNumber(JPaeanEntity, NumberEntity):
     _attr_icon = "mdi:tune"
 
     def __init__(self, runtime, channel):
-        super().__init__(runtime, f"channel_{channel + 1}", f"Channel {channel + 1}")
+        super().__init__(runtime, f"channel_{channel + 1}", CHANNEL_NAMES[channel])
         self.channel = channel
 
     @property

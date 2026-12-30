@@ -1,11 +1,14 @@
 {
+  "title": "J-Paean",
   "config": {
     "flow_title": "J-Paean ({address})",
     "step": {
       "user": {
         "title": "Select J-Paean",
         "description": "Switch on your device and disconnect JoyHub or any other controller.",
-        "data": {"address": "Bluetooth device"}
+        "data": {
+          "address": "Bluetooth device"
+        }
       },
       "confirm": {
         "title": "Add J-Paean",
@@ -17,6 +20,8 @@
       "no_devices": "No unconfigured connectable J-Paean devices were found.",
       "not_supported": "This is not a supported J-Paean device."
     },
-    "error": {"not_supported": "Select a currently discovered J-Paean device."}
+    "error": {
+      "not_supported": "Select a currently discovered J-Paean device."
+    }
   }
 }

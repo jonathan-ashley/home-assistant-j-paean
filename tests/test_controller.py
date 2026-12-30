@@ -165,6 +165,82 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(c.connected)
         self.assertEqual(c.levels, OFF)
 
+    async def test_slider_changes_during_connect_use_latest_only(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def connect(cb):
+            entered.set()
+            await release.wait()
+            client = FakeClient(cb)
+            self.clients.append(client)
+            return client
+
+        c = Controller(connect, lambda: None)
+        first = asyncio.create_task(c.set_level(0, 10))
+        await entered.wait()
+        second = asyncio.create_task(c.set_level(0, 30))
+        third = asyncio.create_task(c.set_level(0, 45))
+        other = asyncio.create_task(c.set_level(1, 5))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(first, second, third, other)
+        self.assertEqual(c.levels, (45, 5, 0))
+        self.assertEqual(self.clients[0].writes, [
+            encode_command(OFF), encode_command((45, 0, 0)),
+            encode_command((45, 5, 0)),
+        ])
+        await c.close()
+
+    async def test_zero_during_connect_prevents_activation_and_closes_unused(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def connect(cb):
+            entered.set()
+            await release.wait()
+            client = FakeClient(cb)
+            self.clients.append(client)
+            return client
+
+        c = Controller(connect, lambda: None)
+        first = asyncio.create_task(c.set_level(0, 10))
+        await entered.wait()
+        zero = asyncio.create_task(c.set_level(0, 0))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(first, zero)
+        await asyncio.sleep(0)
+        self.assertEqual(self.clients[0].writes, [encode_command(OFF)])
+        self.assertFalse(c.connected)
+        self.assertEqual(c.levels, OFF)
+
+    async def test_connection_failure_invalidates_queued_levels_without_replay(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        attempts = 0
+
+        async def connect(cb):
+            nonlocal attempts
+            attempts += 1
+            entered.set()
+            await release.wait()
+            raise RuntimeError("simulated connection failure")
+
+        c = Controller(connect, lambda: None)
+        first = asyncio.create_task(c.set_level(0, 10))
+        await entered.wait()
+        second = asyncio.create_task(c.set_level(0, 30))
+        third = asyncio.create_task(c.set_level(0, 45))
+        await asyncio.sleep(0)
+        release.set()
+        with self.assertLogs("j_paean.controller", level="WARNING") as logs:
+            results = await asyncio.gather(first, second, third, return_exceptions=True)
+        self.assertIn("simulated connection failure", " ".join(logs.output))
+        self.assertIsInstance(results[0], ControlError)
+        self.assertIsNone(results[1])
+        self.assertIsInstance(results[2], ControlError)
+        self.assertEqual(attempts, 1)
+        self.assertFalse(c.connected)
+        self.assertEqual(c.levels, OFF)
+
     async def test_close_blocks_activation(self):
         c = self.controller
         await c.set_level(2, 1)
