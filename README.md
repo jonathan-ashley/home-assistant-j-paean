@@ -129,3 +129,10 @@ and scanner names before sharing logs publicly.
 References:
 - https://contributors.home-assistant.io/core/integrations/bluetooth/
 - https://contributors.home-assistant.io/core/integrations/manifest/
+
+## Licence
+
+Copyright 2026 Jonathan Ashley.
+
+This project is licensed under the [Apache License 2.0](LICENSE)
+(SPDX: `Apache-2.0`).
