@@ -3,20 +3,37 @@ import asyncio
 from dataclasses import dataclass
 import logging
 from time import monotonic
+from pathlib import Path
 
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
 from homeassistant.components import bluetooth
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.components.frontend import add_extra_js_url, remove_extra_js_url
+from homeassistant.components.http import StaticPathConfig
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_ADDRESS, EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.typing import ConfigType
 
-from .const import DEVICE_NAME, DOMAIN, SERVICE_UUID, WRITE_UUID
+from .const import DEVICE_NAME, DOMAIN, SERVICE_UUID, VERSION, WRITE_UUID
 from .controller import Controller, ControlError
+from .services import async_setup_services
 
 _LOGGER = logging.getLogger(__name__)
-PLATFORMS = [Platform.NUMBER, Platform.BUTTON]
+PLATFORMS = [Platform.NUMBER, Platform.BUTTON, Platform.SENSOR]
+STATIC_URL = f"/{DOMAIN}"
+SCRIPT_URL = f"{STATIC_URL}/j-paean-card.js?v={VERSION}"
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    await hass.http.async_register_static_paths([
+        StaticPathConfig(STATIC_URL, str(Path(__file__).parent / "www"), False)
+    ])
+    async_setup_services(hass)
+    return True
 
 
 @dataclass
@@ -118,6 +135,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     ))
     entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, shutdown))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    add_extra_js_url(hass, SCRIPT_URL)
     return True
 
 
@@ -127,4 +145,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await controller.close()
     except ControlError:
         _LOGGER.warning("Unable to verify J-Paean stop on unload; switch off physically", exc_info=True)
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded and not any(
+        other.state is ConfigEntryState.LOADED
+        for other in hass.config_entries.async_entries(DOMAIN)
+        if other.entry_id != entry.entry_id
+    ):
+        try:
+            remove_extra_js_url(hass, SCRIPT_URL)
+        except KeyError:
+            pass
+    return unloaded

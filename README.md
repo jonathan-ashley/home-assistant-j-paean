@@ -1,8 +1,10 @@
 # J-Paean · Home Assistant custom integration
 
 Local Bluetooth control for the J-Paean device used with JoyHub. This is an experimental integration. The initial pilot has been run in Home
-Assistant; the v0.1.1 and v0.1.2 reliability changes have passed simulated transport
-tests but still require hardware verification.
+Assistant; v0.2.0 adds experimental time-limited programs and a dashboard card.
+The program engine and card behavior have passed local simulated tests;
+physical operation and rendering inside a live Home Assistant frontend
+still require verification.
 
 ## Install with Home Assistant Marketplace (2026.11+)
 
@@ -47,10 +49,88 @@ proxies; the initial pilot was tested through a proxy, with some connection fail
 fails, move the device closer to a connectable adapter, ensure it is
 advertising, and consult the Bluetooth integration and system logs.
 
+## Dashboard card (v0.2.0)
+
+The integration ships its own Home Assistant card (no second Marketplace
+repository or external JavaScript library). Install/update the integration,
+restart Home Assistant, and reload the dashboard in your browser. Edit a
+dashboard, choose **Add card**, and look for **J-Paean Control**. Alternatively
+add the following manual card (the defaults match the original pilot's IDs):
+
+```yaml
+type: custom:j-paean-control-card
+internal: number.j_paean_channel_1
+external: number.j_paean_channel_2
+thrusting: number.j_paean_channel_3
+stop: button.j_paean_stop_all
+program: sensor.j_paean_program
+```
+
+Replace IDs with the actual entities shown on the J-Paean device page if they
+were renamed or if Home Assistant generated different IDs. The existing
+Number and button unique IDs are unchanged. The card auto-loads with the
+integration; if it is missing, first reload the browser and verify the
+integration version. A manual module resource at
+`/j_paean/j-paean-card.js?v=0.2.0` is a fallback, not normally required.
+
+- **Manual**: three wide, vertical 0–100% sliders. A manual command is sent
+  on release, not continuously while dragging. The existing 60-second
+  all-zero connection grace period is retained.
+- **Programs**: select a preset and duration, set individual channel limits,
+  then explicitly press Start program. Selecting a preset or moving a limit
+  slider does not actuate the device. Start is disabled until the manual
+  levels are all-zero and at least one limit is above zero.
+- The graphs show one repeating cycle, relative to each selected limit.
+  A moving cursor estimates loop position while running; live percentages
+  show the latest commanded (not measured) levels. Limits are fixed while a
+  program is running. Stop before changing the program or using manual control.
+- **Stop all** is always offered, even while connecting, and attempts
+  all-off and immediate disconnection. Check the physical device if needed.
+
+## Built-in programs
+
+Four original patterns, not reproductions of proprietary app presets:
+
+| Pattern | Cycle | Description |
+| --- | --- | --- |
+| Rolling wave | 12 s | Three staggered, gradual level changes |
+| Alternating | 9 s | Each channel rises and falls in turn |
+| Pulse | 4 s | Shorter rising and falling peaks |
+| Build and release | 16 s | Gradual build followed by a return to zero |
+
+The pattern engine runs in Home Assistant, not in the dashboard browser.
+It calculates complete three-channel commands at up to four frames per second
+and skips unchanged or missed frames (no catch-up bursts). The waveform is
+piecewise linear. The initial pilot accepts a maximum running duration of
+15–900 seconds (default 5 minutes in the card); it stops at the deadline
+and closes the connection, rather than waiting for the manual idle timer.
+The program starts only following an explicit Start action, never automatically
+after a connection loss or Home Assistant restart. Bluetooth errors end the
+program. No nonzero command is replayed or automatically retried after a write
+failure. Manual nonzero changes are rejected while a program is active;
+a manual zero request safely cancels the whole program.
+
+The `j_paean.start_program` action targets the J-Paean Program sensor and
+requires the preset ID, duration in seconds and all three individual limits.
+The sensor exposes the selected preset, running status and end time. The
+card uses these same backend definitions for its graph. During a program
+the controller reports levels to Home Assistant at most approximately once
+a second, apart from normal connection/disconnection notifications. Home
+Assistant may record the commanded levels and program state in its history;
+configure Recorder exclusions yourself if you prefer not to retain that data.
+
+This is a pilot: choose short durations, low limits, and keep physical stop
+controls accessible. Do not run unattended; the software duration is a
+command deadline, not hardware-enforced protection. The device provides no
+acknowledged actuator state, and physical stop time cannot be guaranteed
+if the radio link or process fails. Closing the dashboard does not stop
+a program; use Stop all or the physical control.
+
 ## Behaviour
 
-- No pairing, cloud/API credentials, proprietary app, ongoing polling, or
-  120 ms write loop. The nRF Connect experiment confirmed that one command
+- No pairing, cloud/API credentials, proprietary app or background polling.
+  Manual control does not use a repeating write loop; only explicitly started
+  programs send timed level changes. The nRF Connect experiment confirmed that one command
   persisted until changed and that a normal disconnect stopped the device.
 - When a user requests a nonzero level, establish a BLE connection through
   Home Assistant, check for the expected service/characteristic, send all-off,
@@ -129,12 +209,19 @@ files are changed by the package.
 Run locally, using Python 3.12 or later:
 `python3 -m unittest discover -s tests -v`
 
+For the dependency-free JavaScript mocked-DOM behavior tests, with Node.js:
+`node tests/test_card.cjs`
+
 The dependency-free protocol and state machine tests cover captured packet
 boundaries, level validation, distinct channel updates, no repeated writes,
 60-second idle connection release, idle timeout cancellation and renewal,
 disconnection, errors, stop during connect and
 shutdown, superseded requests during connection, and no replay after
-connection failure. Syntax checks were also run over the HA-facing Python modules.
+connection failure, preset interpolation and limits, program completion, stop
+during connection, manual override protection and program connection loss.
+JavaScript behavior tests cover the card's manual command, graph data, program
+limits, start and stop requests using mocked HA entities. Syntax checks were
+also run over the HA-facing Python and JavaScript modules.
 The latest config flow, Bluetooth API behavior and physical operation still
 need verification on the target (Core 2026.12.4 at development time).
 If errors occur, look for J-Paean messages in system logs; redact addresses

@@ -1,0 +1,56 @@
+start_program:
+  target:
+    entity:
+      integration: j_paean
+      domain: sensor
+  fields:
+    preset:
+      required: true
+      selector:
+        select:
+          options:
+            - label: Rolling wave
+              value: rolling
+            - label: Alternating
+              value: alternating
+            - label: Pulse
+              value: pulse
+            - label: Build and release
+              value: build
+    duration_seconds:
+      required: true
+      default: 300
+      selector:
+        number:
+          min: 15
+          max: 900
+          step: 1
+          unit_of_measurement: s
+          mode: box
+    internal_limit:
+      required: true
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
+    external_limit:
+      required: true
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          unit_of_measurement: "%"
+    thrusting_limit:
+      required: true
+      default: 0
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          unit_of_measurement: "%"

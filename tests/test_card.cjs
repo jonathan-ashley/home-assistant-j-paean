@@ -1,0 +1,100 @@
+/* Dependency-free, mocked-DOM card behavior tests. No real HA or BLE calls. */
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const {execFileSync} = require("node:child_process");
+const integration = path.join(__dirname, "../custom_components/j_paean");
+const presets = JSON.parse(execFileSync("python3", ["-c",
+  "import sys,types,json; p=types.ModuleType('j_paean'); p.__path__=[sys.argv[1]]; sys.modules['j_paean']=p; from j_paean.programs import PRESETS; print(json.dumps(PRESETS))",
+  integration]).toString());
+
+class Element {
+  constructor() {
+    this.children = []; this.attrs = {}; this.value = "0";
+    this.style = { setProperty: (name, value) => { this.style[name] = value; } };
+    this.parentElement = {}; this.disabled = false; this.hidden = false;
+  }
+  setAttribute(name, value) { this.attrs[name] = String(value); }
+  removeAttribute(name) { delete this.attrs[name]; }
+  replaceChildren() { this.children = []; }
+  append(element) { this.children.push(element); }
+}
+class Shadow {
+  set innerHTML(html) {
+    this.elements = Object.fromEntries([...html.matchAll(/id="([^"]+)"/g)].map(m => [m[1],new Element()]));
+  }
+  getElementById(id) { return this.elements[id]; }
+}
+class HTMLElement {
+  attachShadow() { this.shadowRoot = new Shadow(); }
+}
+let Card;
+const context = {
+  HTMLElement, customElements:{ get:()=>undefined, define:(name, cls)=>{Card=cls;} },
+  window:{}, document:{createElement:()=>new Element()}, setInterval, clearInterval,
+  console, Date,
+};
+vm.runInNewContext(fs.readFileSync(path.join(integration,"www/j-paean-card.js"),"utf8"),context);
+assert.ok(Card);
+const calls = [];
+const hass = {
+  states: {
+    "sensor.j_paean_program": {state:"idle", attributes:{presets,connected:true}},
+    "button.j_paean_stop_all": {state:"unknown",attributes:{}},
+  },
+  callService: async (...args) => { calls.push(args); },
+};
+for (let i=1;i<=3;i++) hass.states["number.j_paean_channel_"+i]={state:"0",attributes:{}};
+const tick=()=>new Promise(resolve=>setImmediate(resolve));
+(async()=>{
+  const card=new Card();
+  card.setConfig({});
+  card.hass=hass;
+  assert.equal(card.$("stop").disabled,false,"An unpressed button must remain usable");
+  assert.equal(card.$("slider0").value,"0");
+  card.$("slider0").value="42";
+  card.$("slider0").oninput();
+  assert.equal(calls.length,0,"Manual drag must not send until release");
+  card.$("slider0").onchange();
+  await tick();
+  assert.equal(calls[0][0],"number");
+  assert.equal(calls[0][2].value,42);
+  assert.equal(calls[0][2].entity_id,"number.j_paean_channel_1");
+  card.$("programTab").onclick();
+  assert.equal(card.$("start").disabled,true,"Zero limits cannot start");
+  assert.ok(card.$("curve0").attrs.d.startsWith("M"));
+  card.$("slider0").value="12";
+  card.$("slider0").oninput(); card.$("slider0").onchange();
+  card.$("slider2").value="20";
+  card.$("slider2").oninput(); card.$("slider2").onchange();
+  assert.equal(calls.length,1,"Editing program limits must not actuate the device");
+  assert.equal(card.$("start").disabled,false);
+  await card.$("start").onclick();
+  assert.equal(calls.length,2);
+  assert.equal(calls[1][0],"j_paean");
+  assert.equal(calls[1][1],"start_program");
+  assert.equal(calls[1][2].internal_limit,12);
+  assert.equal(calls[1][2].external_limit,0);
+  assert.equal(calls[1][2].thrusting_limit,20);
+  assert.equal(calls[1][2].duration_seconds,300);
+  assert.equal(calls[1][3].entity_id,"sensor.j_paean_program");
+  hass.states["sensor.j_paean_program"]={state:"running",attributes:{
+    presets,connected:true,preset:"rolling",limits:[12,0,20],duration_seconds:300,
+    started_at:Date.now()/1000-1,ends_at:Date.now()/1000+299,
+  }};
+  hass.states["number.j_paean_channel_1"].state="6";
+  card.hass=hass;
+  assert.equal(card.$("current0").textContent,"Now 6%");
+  assert.equal(card.$("slider0").disabled,true);
+  assert.equal(card.$("start").disabled,true);
+  assert.equal(card.$("stop").disabled,false);
+  assert.ok(card.$("remaining").textContent.includes("remaining"));
+  card.$("manualTab").onclick();
+  assert.equal(card.$("slider0").disabled,true);
+  await card.$("stop").onclick();
+  assert.equal(calls[2][0],"button");
+  assert.equal(calls[2][1],"press");
+  assert.equal(calls[2][2].entity_id,"button.j_paean_stop_all");
+  console.log("Card behavior tests passed");
+})().catch(e=>{ console.error(e);process.exitCode=1; });

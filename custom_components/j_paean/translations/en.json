@@ -23,5 +23,33 @@
     "error": {
       "not_supported": "Select a currently discovered J-Paean device."
     }
+  },
+  "services": {
+    "start_program": {
+      "name": "Start program",
+      "description": "Explicitly start a time-limited preset while the device is all-zero.",
+      "fields": {
+        "preset": {
+          "name": "Preset",
+          "description": "Choose the repeating pattern."
+        },
+        "duration_seconds": {
+          "name": "Maximum duration",
+          "description": "Stop automatically after 15 to 900 seconds."
+        },
+        "internal_limit": {
+          "name": "Internal vibration limit",
+          "description": "Maximum commanded percentage."
+        },
+        "external_limit": {
+          "name": "External vibration limit",
+          "description": "Maximum commanded percentage."
+        },
+        "thrusting_limit": {
+          "name": "Thrusting limit",
+          "description": "Maximum commanded percentage."
+        }
+      }
+    }
   }
 }
