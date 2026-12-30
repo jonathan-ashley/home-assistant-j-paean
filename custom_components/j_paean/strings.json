@@ -1,0 +1,22 @@
+{
+  "config": {
+    "flow_title": "J-Paean ({address})",
+    "step": {
+      "user": {
+        "title": "Select J-Paean",
+        "description": "Switch on your device and disconnect JoyHub or any other controller.",
+        "data": {"address": "Bluetooth device"}
+      },
+      "confirm": {
+        "title": "Add J-Paean",
+        "description": "Add the J-Paean with Bluetooth address {address}. No output will be activated during setup."
+      }
+    },
+    "abort": {
+      "already_configured": "This device is already configured.",
+      "no_devices": "No unconfigured connectable J-Paean devices were found.",
+      "not_supported": "This is not a supported J-Paean device."
+    },
+    "error": {"not_supported": "Select a currently discovered J-Paean device."}
+  }
+}
