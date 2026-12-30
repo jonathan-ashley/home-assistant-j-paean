@@ -1,0 +1,102 @@
+# J-Paean · Home Assistant custom integration (v0.1.0 pilot)
+
+Local Bluetooth control for the J-Paean device used with JoyHub. This version
+is a development candidate, tested with captured packet data and simulated
+connections, not yet tested inside a running Home Assistant instance.
+
+## Install
+
+1. Extract this archive. Copy the entire `custom_components/j_paean/` folder
+   into the Home Assistant configuration directory, so the manifest is located
+   at `/config/custom_components/j_paean/manifest.json`. Use your normal
+   authenticated local file-management method. Do not overwrite an unrelated
+   existing integration.
+2. Restart Home Assistant when convenient.
+3. Power on the device and disconnect/close JoyHub, nRF Connect and any other
+   Bluetooth controller. Keep the device safely set aside for testing.
+4. Go to **Settings → Devices & services**. Look for a discovered J-Paean,
+   or choose **Add integration → J-Paean**. Confirm the correct advertised
+   Bluetooth address. Discovery does not activate output.
+5. Open the new device in Home Assistant. It has three Number entities
+   (Channel 1–3, 0–100%) and a Stop all button. No dashboard changes are made.
+6. Test each channel separately at **1%**, then set it to **0%** or press
+   Stop all. Check actual physical behaviour. Test combined low levels only
+   after all three individual channels are verified.
+
+A connectable Home Assistant Bluetooth adapter must be in range. Home
+Assistant's Bluetooth routing also supports compatible active Bluetooth
+proxies; proxy operation has not been tested with this device. If discovery
+fails, move the device closer to a connectable adapter, ensure it is
+advertising, and consult the Bluetooth integration and system logs.
+
+## Behaviour
+
+- No pairing, cloud/API credentials, proprietary app, ongoing polling, or
+  120 ms write loop. The nRF Connect experiment confirmed that one command
+  persisted until changed and that a normal disconnect stopped the device.
+- When a user requests a nonzero level, establish a BLE connection through
+  Home Assistant, check for the expected service/characteristic, send all-off,
+  then send the new complete three-channel command.
+- Keep the connection while a channel has a nonzero commanded value.
+- Setting the last active channel to zero or pressing Stop all writes zero
+  to all channels and disconnects, freeing the Bluetooth connection.
+- Any detected unexpected disconnect clears all remembered channel levels.
+  No background reconnection or restoration of active levels takes place.
+  A new, explicit command is necessary to activate the device again.
+- On unload/shutdown, zero and disconnect are attempted. A failed write
+  triggers a disconnect attempt; the integration never automatically retries
+  an activation command. If the connection cannot be closed, the displayed
+  command state becomes unknown and further activation is blocked until
+  Stop all succeeds.
+- State is optimistic: the peripheral did not send state feedback during
+  the captures. A successful Write Without Response is not a physical
+  confirmation. Stop all controls only a connection owned by this integration;
+  it can't stop an independent app that has taken ownership.
+- A clean disconnect stopping the device does not prove that every possible
+  radio, proxy, process or power failure stops it instantly; detection of
+  unexpected link loss may take time. Keep the physical control accessible.
+  Do not use this pilot for unattended or automatically resumed operation.
+
+## Protocol evidence
+
+Advertised name: J-Paean; advertised service UUID 00A0.
+Operational service FFA0; characteristic FFA1 (Write Without Response).
+Notification characteristic FFA2 had no observed operational state updates.
+Complete operational packet: `A0 03 C1 C2 C3 00 AA`.
+
+Packet capture established channel mapping and simultaneous control.
+Channel 1 minimum active byte 0x42 (66), maximum 0xFF (255) and off 0x00.
+The native app sent complete packets every ~120 ms, but direct control
+worked without repeating them or sending its proprietary initialisation.
+This version provisionally uses the same active interval for all three
+channels, with linear interpolation from 1% → 66 through 100% → 255, and
+0% → 0. The exact JoyHub percentage curve and exact channel 2/3 endpoints
+have not been established; Home Assistant percentages are an approximate
+normalization, not a claim of exact equivalence.
+
+The implementation stores no particular user's Bluetooth address in the
+source and asks the user to select/confirm their discovered device.
+
+## Remove / roll back
+
+First press Stop all and verify the physical device is stopped. Delete the
+J-Paean config entry in Devices & services, remove only
+`/config/custom_components/j_paean/`, then restart Home Assistant. Retain the
+archive to reinstall if desired. No other integrations or configuration
+files are changed by the package.
+
+## Tests
+
+Run locally, using Python 3.12 or later:
+`python3 -m unittest discover -s tests -v`
+
+The dependency-free protocol and state machine tests cover captured packet
+boundaries, level validation, distinct channel updates, no repeated writes,
+idle connection release, disconnection, errors, stop during connect and
+shutdown. Syntax checks were also run over the HA-facing Python modules.
+Actual config flow, HA API integration, BLE transport and hardware validation
+are still required on the target (Core 2026.12.4 at development time).
+
+References:
+- https://contributors.home-assistant.io/core/integrations/bluetooth/
+- https://contributors.home-assistant.io/core/integrations/manifest/
