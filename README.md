@@ -1,7 +1,7 @@
 # J-Paean · Home Assistant custom integration
 
 Local Bluetooth control for the J-Paean device used with JoyHub. This is an experimental integration. The initial pilot has been run in Home
-Assistant; the v0.1.1 reliability changes have passed simulated transport
+Assistant; the v0.1.1 and v0.1.2 reliability changes have passed simulated transport
 tests but still require hardware verification.
 
 ## Install with Home Assistant Marketplace (2026.11+)
@@ -64,8 +64,21 @@ advertising, and consult the Bluetooth integration and system logs.
   older request, rather than activating at an obsolete level. Pending
   requests invalidated by a connection failure or Stop all are never replayed.
 - Keep the connection while a channel has a nonzero commanded value.
-- Setting the last active channel to zero or pressing Stop all writes zero
-  to all channels and disconnects, freeing the Bluetooth connection.
+- Setting the last active channel to zero immediately writes an all-off
+  command. From v0.1.2, the BLE link remains open for up to 60 seconds
+  of all-zero commanded state, allowing the next explicit slider change to
+  use the existing connection. A nonzero command cancels the idle timeout;
+  a later return to all-zero starts a new 60-second timeout. No keepalive
+  or nonzero command is sent by the timer.
+- Stop all still sends zero and disconnects immediately, including during
+  the idle grace period. Failed writes and unexpected connection loss
+  retain the existing fail-closed behavior; unload/shutdown still stop
+  and disconnect. The grace period can occupy a Bluetooth proxy
+  connection slot and increase idle battery consumption.
+- An all-off write has no device-level acknowledgement. If that write
+  is lost, the physical device may not stop until the idle disconnect.
+  For a definitive stop, use Stop all and check the physical device;
+  switch it off physically if needed.
 - Any detected unexpected disconnect clears all remembered channel levels.
   No background reconnection or restoration of active levels takes place.
   A new, explicit command is necessary to activate the device again.
@@ -118,10 +131,11 @@ Run locally, using Python 3.12 or later:
 
 The dependency-free protocol and state machine tests cover captured packet
 boundaries, level validation, distinct channel updates, no repeated writes,
-idle connection release, disconnection, errors, stop during connect and
+60-second idle connection release, idle timeout cancellation and renewal,
+disconnection, errors, stop during connect and
 shutdown, superseded requests during connection, and no replay after
 connection failure. Syntax checks were also run over the HA-facing Python modules.
-The v0.1.1 config flow, Bluetooth API behavior and physical operation still
+The latest config flow, Bluetooth API behavior and physical operation still
 need verification on the target (Core 2026.12.4 at development time).
 If errors occur, look for J-Paean messages in system logs; redact addresses
 and scanner names before sharing logs publicly.

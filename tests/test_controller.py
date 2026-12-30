@@ -15,7 +15,7 @@ pkg.__path__ = [str(ROOT)]
 sys.modules["j_paean"] = pkg
 from j_paean.controller import Controller, ControlError
 from j_paean.protocol import encode_command, encode_level, OFF
-from j_paean.const import WRITE_UUID
+from j_paean.const import IDLE_DISCONNECT_SECONDS, WRITE_UUID
 
 
 class FakeClient:
@@ -25,6 +25,7 @@ class FakeClient:
         self.writes = []
         self.fail_write = False
         self.fail_disconnect = False
+        self.closed = asyncio.Event()
 
     async def write_gatt_char(self, characteristic, data, *, response):
         assert characteristic == WRITE_UUID and response is False
@@ -37,10 +38,12 @@ class FakeClient:
             raise RuntimeError("simulated disconnect failure")
         self.is_connected = False
         self.disconnected(self)
+        self.closed.set()
 
     def lose_connection(self):
         self.is_connected = False
         self.disconnected(self)
+        self.closed.set()
 
 
 class ProtocolTests(unittest.TestCase):
@@ -93,12 +96,150 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(c.connected)
         self.assertEqual(c.levels, OFF)
 
-    async def test_last_channel_off_releases_connection(self):
+    async def test_default_idle_timeout_is_60_seconds(self):
+        c = self.controller
+        self.assertEqual(IDLE_DISCONNECT_SECONDS, 60)
+        await c.set_level(0, 1)
+        await c.set_level(0, 0)
+        self.assertTrue(c.connected)
+        self.assertEqual(c.levels, OFF)
+        timer = c._idle_timer
+        self.assertIsNotNone(timer)
+        self.assertAlmostEqual(
+            timer.when() - asyncio.get_running_loop().time(), 60, delta=0.5
+        )
+        # Repeating an already-zero command does not prolong the timeout.
+        await c.set_level(0, 0)
+        self.assertIs(c._idle_timer, timer)
+        await c.stop_all()
+        self.assertFalse(c.connected)
+        self.assertTrue(timer.cancelled())
+
+    async def test_last_channel_off_writes_zero_and_releases_after_grace(self):
+        c = self.controller
+        c._idle_disconnect_seconds = 0.02
+        await c.set_level(0, 1)
+        await c.set_level(0, 0)
+        self.assertTrue(c.connected)
+        client = self.clients[0]
+        writes = list(client.writes)
+        self.assertEqual(writes[-1], encode_command(OFF))
+        await asyncio.wait_for(client.closed.wait(), 1)
+        self.assertFalse(c.connected)
+        self.assertEqual(c.levels, OFF)
+        self.assertEqual(client.writes, writes)
+        await c.set_level(1, 1)
+        self.assertEqual(len(self.clients), 2)
+        self.assertEqual(self.clients[1].writes, [
+            encode_command(OFF), encode_command((0, 1, 0))
+        ])
+        await c.close()
+
+    async def test_resume_within_grace_reuses_connection_and_cancels_timer(self):
+        c = self.controller
+        c._idle_disconnect_seconds = 0.03
+        await c.set_level(0, 1)
+        await c.set_level(0, 0)
+        old_timer = c._idle_timer
+        await c.set_level(1, 2)
+        self.assertTrue(old_timer.cancelled())
+        self.assertIsNone(c._idle_timer)
+        await asyncio.sleep(0.06)
+        self.assertTrue(c.connected)
+        self.assertEqual(len(self.clients), 1)
+        self.assertEqual(c.levels, (0, 2, 0))
+        self.assertEqual(self.clients[0].writes[-1], encode_command((0, 2, 0)))
+        # A subsequent all-zero transition gets a new full grace period.
+        await c.set_level(1, 0)
+        self.assertIsNot(c._idle_timer, old_timer)
+        await asyncio.wait_for(self.clients[0].closed.wait(), 1)
+        self.assertFalse(c.connected)
+
+    async def test_explicit_stop_and_close_do_not_wait_for_idle_timeout(self):
         c = self.controller
         await c.set_level(0, 1)
         await c.set_level(0, 0)
+        timer = c._idle_timer
+        await c.stop_all()
+        self.assertTrue(timer.cancelled())
         self.assertFalse(c.connected)
-        self.assertEqual(self.clients[0].writes[-1], encode_command(OFF))
+        await c.set_level(0, 1)
+        await c.set_level(0, 0)
+        timer = c._idle_timer
+        await c.close()
+        self.assertTrue(timer.cancelled())
+        self.assertFalse(c.connected)
+
+    async def test_nonzero_other_channel_prevents_idle_timeout(self):
+        c = self.controller
+        await c.set_level(0, 1)
+        await c.set_level(1, 1)
+        await c.set_level(0, 0)
+        self.assertIsNone(c._idle_timer)
+        self.assertTrue(c.connected)
+        self.assertEqual(c.levels, (0, 1, 0))
+        await c.close()
+
+    async def test_disconnect_during_grace_invalidates_timer_and_never_replays(self):
+        c = self.controller
+        c._idle_disconnect_seconds = 0.03
+        await c.set_level(0, 1)
+        await c.set_level(0, 0)
+        old_timer = c._idle_timer
+        self.clients[0].lose_connection()
+        self.assertTrue(old_timer.cancelled())
+        self.assertFalse(c.connected)
+        await c.set_level(2, 1)
+        await asyncio.sleep(0.06)
+        self.assertTrue(c.connected)
+        self.assertEqual(c.levels, (0, 0, 1))
+        self.assertEqual(len(self.clients), 2)
+        await c.close()
+
+    async def test_command_during_planned_idle_disconnect_starts_fresh_session(self):
+        c = self.controller
+        c._idle_disconnect_seconds = 0.02
+        await c.set_level(0, 1)
+        client = self.clients[0]
+        entered, release = asyncio.Event(), asyncio.Event()
+        disconnect = client.disconnect
+
+        async def delayed_disconnect():
+            entered.set()
+            await release.wait()
+            await disconnect()
+
+        client.disconnect = delayed_disconnect
+        await c.set_level(0, 0)
+        await asyncio.wait_for(entered.wait(), 1)
+        fresh = asyncio.create_task(c.set_level(2, 2))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(fresh, 1)
+        self.assertTrue(client.closed.is_set())
+        self.assertEqual(len(self.clients), 2)
+        self.assertEqual(self.clients[1].writes, [
+            encode_command(OFF), encode_command((0, 0, 2))
+        ])
+        await c.close()
+
+    async def test_failed_idle_disconnect_blocks_activation_until_stop(self):
+        c = self.controller
+        c._idle_disconnect_seconds = 0.01
+        await c.set_level(0, 1)
+        await c.set_level(0, 0)
+        client = self.clients[0]
+        client.fail_disconnect = True
+        with self.assertLogs("j_paean.controller", level="WARNING"):
+            await asyncio.sleep(0.06)
+        self.assertIsNone(c.levels)
+        self.assertTrue(c.connected)
+        with self.assertRaises(ControlError):
+            await c.set_level(2, 1)
+        client.fail_disconnect = False
+        await c.stop_all()
+        self.assertFalse(c.connected)
+        self.assertEqual(c.levels, OFF)
 
     async def test_unexpected_disconnect_resets_and_no_replay(self):
         c = self.controller
@@ -191,7 +332,7 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
         ])
         await c.close()
 
-    async def test_zero_during_connect_prevents_activation_and_closes_unused(self):
+    async def test_zero_during_connect_prevents_activation_and_closes_after_grace(self):
         entered, release = asyncio.Event(), asyncio.Event()
 
         async def connect(cb):
@@ -201,14 +342,14 @@ class ControllerTests(unittest.IsolatedAsyncioTestCase):
             self.clients.append(client)
             return client
 
-        c = Controller(connect, lambda: None)
+        c = Controller(connect, lambda: None, idle_disconnect_seconds=0.02)
         first = asyncio.create_task(c.set_level(0, 10))
         await entered.wait()
         zero = asyncio.create_task(c.set_level(0, 0))
         await asyncio.sleep(0)
         release.set()
         await asyncio.gather(first, zero)
-        await asyncio.sleep(0)
+        await asyncio.wait_for(self.clients[0].closed.wait(), 1)
         self.assertEqual(self.clients[0].writes, [encode_command(OFF)])
         self.assertFalse(c.connected)
         self.assertEqual(c.levels, OFF)
