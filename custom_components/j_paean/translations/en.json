@@ -27,11 +27,11 @@
   "services": {
     "start_program": {
       "name": "Start program",
-      "description": "Explicitly start a time-limited preset while the device is all-zero.",
+      "description": "Explicitly start a time-limited built-in or saved program while the device is all-zero.",
       "fields": {
         "preset": {
-          "name": "Preset",
-          "description": "Choose the repeating pattern."
+          "name": "Program ID",
+          "description": "Use a built-in ID or a custom program ID from the Program sensor."
         },
         "duration_seconds": {
           "name": "Maximum duration",
@@ -48,6 +48,38 @@
         "thrusting_limit": {
           "name": "Thrusting limit",
           "description": "Maximum commanded percentage."
+        }
+      }
+    },
+    "save_program": {
+      "name": "Save custom program",
+      "description": "Save a new or revised program definition without operating the device.",
+      "fields": {
+        "definition": {
+          "name": "Program definition",
+          "description": "Name, cycle duration and synchronized time points."
+        },
+        "program_id": {
+          "name": "Existing program ID",
+          "description": "Omit to create a new program."
+        },
+        "expected_revision": {
+          "name": "Expected revision",
+          "description": "Required when editing an existing program."
+        }
+      }
+    },
+    "delete_program": {
+      "name": "Delete custom program",
+      "description": "Delete a saved definition without operating the device.",
+      "fields": {
+        "program_id": {
+          "name": "Program ID",
+          "description": "ID of the saved custom program."
+        },
+        "expected_revision": {
+          "name": "Expected revision",
+          "description": "Current revision of the saved custom program."
         }
       }
     }

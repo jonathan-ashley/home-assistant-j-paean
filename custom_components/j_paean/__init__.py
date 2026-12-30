@@ -16,10 +16,12 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
+from homeassistant.helpers.storage import Store
 
 from .const import DEVICE_NAME, DOMAIN, SERVICE_UUID, VERSION, WRITE_UUID
 from .controller import Controller, ControlError
 from .services import async_setup_services
+from .library import ProgramLibrary
 
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.NUMBER, Platform.BUTTON, Platform.SENSOR]
@@ -42,6 +44,7 @@ class Runtime:
     signal: str
     address: str
     hass: HomeAssistant
+    library: ProgramLibrary
 
     @property
     def available(self) -> bool:
@@ -110,7 +113,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return client
 
     controller = Controller(connect, changed)
-    entry.runtime_data = Runtime(controller, signal, address, hass)
+    library = ProgramLibrary(Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.programs"), changed)
+    await library.load()
+    entry.runtime_data = Runtime(controller, signal, address, hass, library)
 
     @callback
     def advertisement(_info, _change) -> None:
@@ -156,3 +161,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except KeyError:
             pass
     return unloaded
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove device-scoped custom programs when the config entry is deleted."""
+    await Store(hass, 1, f"{DOMAIN}.{entry.entry_id}.programs").async_remove()

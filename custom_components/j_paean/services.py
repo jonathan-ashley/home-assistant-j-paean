@@ -6,7 +6,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import service
 
 from .const import DOMAIN
-from .programs import MAX_DURATION_SECONDS, MIN_DURATION_SECONDS, PRESETS
+from .programs import MAX_DURATION_SECONDS, MIN_DURATION_SECONDS
 
 
 def _integer(value):
@@ -29,7 +29,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
         "start_program",
         entity_domain=SENSOR_DOMAIN,
         schema={
-            probatio.Required("preset"): probatio.In(PRESETS),
+            probatio.Required("preset"): str,
             probatio.Required("duration_seconds"): probatio.All(
                 _integer, probatio.Range(min=MIN_DURATION_SECONDS, max=MAX_DURATION_SECONDS)
             ),
@@ -38,4 +38,19 @@ def async_setup_services(hass: HomeAssistant) -> None:
             probatio.Required("thrusting_limit"): level,
         },
         func="async_start_program",
+    )
+    service.async_register_platform_entity_service(
+        hass, DOMAIN, "save_program", entity_domain=SENSOR_DOMAIN,
+        schema={
+            probatio.Required("definition"): dict,
+            probatio.Optional("program_id"): str,
+            probatio.Optional("expected_revision"): _integer,
+        }, func="async_save_program",
+    )
+    service.async_register_platform_entity_service(
+        hass, DOMAIN, "delete_program", entity_domain=SENSOR_DOMAIN,
+        schema={
+            probatio.Required("program_id"): str,
+            probatio.Required("expected_revision"): _integer,
+        }, func="async_delete_program",
     )

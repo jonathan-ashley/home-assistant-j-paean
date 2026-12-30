@@ -32,7 +32,7 @@ class HTMLElement {
 let Card;
 const context = {
   HTMLElement, customElements:{ get:()=>undefined, define:(name, cls)=>{Card=cls;} },
-  window:{}, document:{createElement:()=>new Element()}, setInterval, clearInterval,
+  window:{}, document:{createElement:()=>new Element(),createElementNS:()=>new Element()}, setInterval, clearInterval,
   console, Date,
 };
 vm.runInNewContext(fs.readFileSync(path.join(integration,"www/j-paean-card.js"),"utf8"),context);
@@ -171,5 +171,51 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
   await pending;
   assert.equal(card.$("slider0").disabled,true);
   assert.equal(card.$("connect").disabled,false);
+  // Library edits and preview are available offline, but cannot start BLE.
+  const attrs=hass.states["sensor.j_paean_program"].attributes;
+  Object.assign(attrs,{custom_programs:{},custom_program_limits:{max_programs:24,max_frames:49,max_cycle_seconds:120}});
+  hass.callService=async (...args)=>calls.push(args);
+  card.hass=hass;
+  const initialCalls=calls.length;
+  card.$("libraryToggle").onclick();
+  assert.equal(card.$("libraryPanel").hidden,false);
+  card.$("draftName").value="Test wave";
+  card.$("pointLevel0").value="25";
+  card.$("pointLevel0").onchange();
+  card.$("addPoint").onclick();
+  assert.equal(card._draft.frames.length,4);
+  card.$("previewDraft").onclick();
+  assert.equal(Object.hasOwn(card.$("previewCursor").attrs,"hidden"),false);
+  assert.equal(calls.length,initialCalls);
+  card.$("exportPattern").onclick();
+  const exported=JSON.parse(card.$("programJson").value);
+  assert.equal(exported.program.name,"Test wave");
+  assert.equal(exported.version,1);
+  card.$("programJson").value=JSON.stringify({...exported,program:{...exported.program,frames:[[0,101,0,0],[8,101,0,0]]}});
+  card.$("importPattern").onclick();
+  assert.ok(card.$("editorStatus").textContent.includes("Points"));
+  assert.equal(card._draft.frames.length,4);
+  card.$("programJson").value=JSON.stringify(exported);
+  card.$("importPattern").onclick();
+  assert.equal(card._draftId,null);
+  await card.$("draftSave").onclick();
+  assert.equal(calls.length,initialCalls+1);
+  assert.equal(calls.at(-1)[1],"save_program");
+  assert.equal(calls.at(-1)[2].definition.name,"Test wave");
+  assert.equal(calls.at(-1)[3].entity_id,"sensor.j_paean_program");
+  assert.equal(card.$("start").disabled,true);
+  const customId="custom_"+"f".repeat(32);
+  attrs.custom_programs[customId]={...exported.program,revision:1};
+  connection("connected");
+  hass.states["sensor.j_paean_program"].attributes.idle_disconnect_at=Date.now()/1000+60;
+  card.hass=hass;
+  assert.equal(card.$("idleCountdown").hidden,false);
+  assert.ok(card.$("idleCountdown").textContent.includes("1:00"));
+  card.$("programTab").onclick();
+  card.$("preset").onchange({target:{value:customId}});
+  card.$("slider0").value="10";card.$("slider0").oninput();
+  await card.$("start").onclick();
+  assert.equal(calls.at(-1)[1],"start_program");
+  assert.equal(calls.at(-1)[2].preset,customId);
   console.log("Card behavior tests passed");
 })().catch(e=>{ console.error(e);process.exitCode=1; });

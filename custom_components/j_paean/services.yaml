@@ -7,16 +7,7 @@ start_program:
     preset:
       required: true
       selector:
-        select:
-          options:
-            - label: Rolling wave
-              value: rolling
-            - label: Alternating
-              value: alternating
-            - label: Pulse
-              value: pulse
-            - label: Build and release
-              value: build
+        text:
     duration_seconds:
       required: true
       default: 300
@@ -54,3 +45,39 @@ start_program:
           max: 100
           step: 1
           unit_of_measurement: "%"
+save_program:
+  target:
+    entity:
+      integration: j_paean
+      domain: sensor
+  fields:
+    definition:
+      required: true
+      selector:
+        object:
+    program_id:
+      selector:
+        text:
+    expected_revision:
+      selector:
+        number:
+          min: 1
+          max: 1000000000
+          mode: box
+delete_program:
+  target:
+    entity:
+      integration: j_paean
+      domain: sensor
+  fields:
+    program_id:
+      required: true
+      selector:
+        text:
+    expected_revision:
+      required: true
+      selector:
+        number:
+          min: 1
+          max: 1000000000
+          mode: box

@@ -1,13 +1,14 @@
 """Connection-scoped command state and fail-closed control."""
 import asyncio
 from collections.abc import Awaitable, Callable
+from copy import deepcopy
 import logging
 from time import time
 from typing import Protocol
 
 from .const import IDLE_DISCONNECT_SECONDS, WRITE_UUID
 from .protocol import OFF, encode_command, validate_level
-from .programs import FRAME_INTERVAL, ProgramRun, frame_at, validate_program
+from .programs import FRAME_INTERVAL, PRESETS, ProgramRun, frame_at, validate_program
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -39,6 +40,7 @@ class Controller:
         self._idle_disconnect_seconds = idle_disconnect_seconds
         self._idle_timer: asyncio.TimerHandle | None = None
         self._idle_token = 0
+        self.idle_disconnect_at: float | None = None
         self._connecting = False
         self._closing_transport = False
         self._stop_requests = 0
@@ -193,6 +195,7 @@ class Controller:
     def _cancel_idle_disconnect(self) -> None:
         """Invalidate even a timeout callback already waiting for the lock."""
         self._idle_token += 1
+        self.idle_disconnect_at = None
         if self._idle_timer is not None:
             self._idle_timer.cancel()
             self._idle_timer = None
@@ -227,6 +230,7 @@ class Controller:
             self._cleanup_tasks.add(task)
             task.add_done_callback(self._cleanup_tasks.discard)
 
+        self.idle_disconnect_at = time() + self._idle_disconnect_seconds
         self._idle_timer = asyncio.get_running_loop().call_later(
             self._idle_disconnect_seconds, expired
         )
@@ -281,9 +285,9 @@ class Controller:
                     self._check_epoch(epoch)
                 self.levels = levels
                 self.program_error = None
-                self._changed()
                 if levels == OFF:
                     self._schedule_idle_disconnect(client, epoch)
+                self._changed()
             except asyncio.CancelledError:
                 await self._fail()
                 raise
@@ -310,10 +314,12 @@ class Controller:
         )
 
     async def start_program(
-        self, preset: str, duration_seconds: int, limits: tuple[int, int, int]
+        self, preset: str, duration_seconds: int, limits: tuple[int, int, int], *, custom_patterns=None
     ) -> None:
         """Reserve a session only on an explicit, valid start while all-zero."""
-        duration_seconds, limits = validate_program(preset, duration_seconds, limits)
+        patterns = {**(custom_patterns or {}), **PRESETS}
+        duration_seconds, limits = validate_program(preset, duration_seconds, limits, patterns)
+        pattern = deepcopy(patterns[preset])
         self._require_ready()
         epoch = self._epoch
         async with self._lock:
@@ -328,7 +334,7 @@ class Controller:
                 raise ControlError("Bluetooth connection was lost; issue a fresh command")
             self._epoch += 1
             self._cancel_idle_disconnect()
-            run = ProgramRun(preset, duration_seconds, limits, self._epoch)
+            run = ProgramRun(preset, duration_seconds, limits, self._epoch, pattern)
             self.program = run
             self.program_error = None
             self._changed()
@@ -363,7 +369,7 @@ class Controller:
                         break
                     if not self.connected:
                         raise ControlError("Bluetooth connection lost during program")
-                    target = frame_at(run.preset, now - start, run.limits)
+                    target = frame_at(run.preset, now - start, run.limits, run.pattern)
                     if target != self.levels:
                         # An outstanding write cannot extend the program deadline.
                         async with asyncio.timeout(deadline - now):

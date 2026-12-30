@@ -46,8 +46,8 @@ PRESETS = {
 }
 
 
-def validate_program(preset: str, duration_seconds: int, limits: tuple[int, int, int]):
-    if preset not in PRESETS:
+def validate_program(preset: str, duration_seconds: int, limits: tuple[int, int, int], patterns=None):
+    if preset not in (PRESETS if patterns is None else patterns):
         raise ValueError("Unknown J-Paean program")
     if (
         isinstance(duration_seconds, bool)
@@ -65,9 +65,9 @@ def validate_program(preset: str, duration_seconds: int, limits: tuple[int, int,
     return int(duration_seconds), checked
 
 
-def frame_at(preset: str, elapsed: float, limits: tuple[int, int, int]):
+def frame_at(preset: str, elapsed: float, limits: tuple[int, int, int], pattern=None):
     """Sample all three channels in one atomic, limit-clamped command."""
-    pattern = PRESETS[preset]
+    pattern = PRESETS[preset] if pattern is None else pattern
     phase = elapsed % pattern["cycle_seconds"]
     frames = pattern["frames"]
     for left, right in zip(frames, frames[1:]):
@@ -86,5 +86,6 @@ class ProgramRun:
     duration_seconds: int
     limits: tuple[int, int, int]
     epoch: int
+    pattern: dict
     stop: asyncio.Event = field(default_factory=asyncio.Event)
     started_at: float | None = None

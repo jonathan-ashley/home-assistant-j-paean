@@ -1,0 +1,57 @@
+name: Verify and publish integration release
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'custom_components/j_paean/manifest.json'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: j-paean-release
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify
+        run: |
+          python3 -m unittest discover -s tests -v
+          python3 -m compileall -q custom_components
+          node --check custom_components/j_paean/www/j-paean-card.js
+          node tests/test_card.cjs
+  release:
+    if: github.ref == 'refs/heads/main'
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish matching manifest version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import json; print(json.load(open("custom_components/j_paean/manifest.json"))["version"])')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if gh release view "$version" >/dev/null 2>&1; then
+            echo "Release $version already exists; never retag an existing release."
+            exit 0
+          fi
+          python3 - "$version" <<'PY'
+          import pathlib, sys
+          version = sys.argv[1]
+          changelog = pathlib.Path("CHANGELOG.md").read_text()
+          header = f"## {version}\n"
+          if header not in changelog:
+              raise SystemExit("Missing release notes")
+          notes = changelog.split(header, 1)[1].split("\n## ", 1)[0].strip()
+          if not notes:
+              raise SystemExit("Empty release notes")
+          pathlib.Path("/tmp/j-paean-release-notes.md").write_text(notes + "\n")
+          PY
+          gh release create "$version" --target "$GITHUB_SHA" --title "J-Paean $version" --notes-file /tmp/j-paean-release-notes.md

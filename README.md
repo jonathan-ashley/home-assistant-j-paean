@@ -2,9 +2,12 @@
 
 Local Bluetooth control for the J-Paean device used with JoyHub. This is an experimental integration. The initial pilot has been run in Home
 Assistant. v0.2.0 introduced time-limited programs and a dashboard card;
-v0.3.0 introduces explicit connection management and a unified idle timeout.
-The new connection behavior has passed local simulated tests and still
-requires verification on the physical device and Home Assistant frontend.
+v0.3.0 introduced explicit connection management and a unified idle timeout,
+which has been piloted successfully on the original device. v0.5.0 adds a
+persistent custom program library, graphical editor, import/export, idle
+countdown, elapsed/remaining progress, and original integration branding.
+The new editor and storage behavior have been exercised in simulated tests;
+installation and physical operation of this release still need pilot verification.
 
 ## Install with Home Assistant Marketplace (2026.11+)
 
@@ -17,8 +20,8 @@ requires verification on the physical device and Home Assistant frontend.
    integration, then restart Home Assistant when prompted.
 4. If upgrading a manual pilot install, keep the existing config entry:
    no re-discovery is required. The three entities retain their unique IDs.
-5. Future updates can be installed via **Settings → Updates**. During the
-   pilot, Marketplace tracks the default branch until GitHub releases exist.
+5. Future updates can be installed via **Settings → Updates**. Versioned releases use the version
+   in the manifest as the GitHub release tag (for example, 0.5.0).
    Check the installed manifest version after updating.
 
 Only Home Assistant Core 2026.12.4 has been used for the initial pilot;
@@ -50,7 +53,7 @@ proxies; the initial pilot was tested through a proxy, with some connection fail
 fails, move the device closer to a connectable adapter, ensure it is
 advertising, and consult the Bluetooth integration and system logs.
 
-## Dashboard card (v0.3.0)
+## Dashboard card (v0.5.0)
 
 The integration ships its own Home Assistant card (no second Marketplace
 repository or external JavaScript library). Install/update the integration,
@@ -74,13 +77,14 @@ were renamed or if Home Assistant generated different IDs. The existing
 Number and button unique IDs are unchanged. The card auto-loads with the
 integration; if it is missing, first reload the browser and verify the
 integration version. A manual module resource at
-`/j_paean/j-paean-card.js?v=0.3.0` is a fallback, not normally required.
+`/j_paean/j-paean-card.js?v=0.5.0` is a fallback, not normally required.
 
 - **Connect / Disconnect**: only Connect opens a Bluetooth link. It sends
   all-off before enabling the controls. Disconnect sends all-off and closes
   the link immediately; it can also cancel a pending Connect. All output
   controls are locked when disconnected or connecting. The original card
   configuration automatically gains these buttons with their default IDs.
+  When the idle timer is active the card shows an estimated countdown.
 - **Manual**: three wide, vertical 0–100% sliders. A manual command is sent
   on release, not continuously while dragging. The existing 60-second
   all-zero connection grace period is retained.
@@ -90,11 +94,56 @@ integration version. A manual module resource at
   levels are all-zero and at least one limit is above zero.
 - The graphs show one repeating cycle, relative to each selected limit.
   A moving cursor estimates loop position while running; live percentages
-  show the latest commanded (not measured) levels. Limits are fixed while a
+  show the latest commanded (not measured) levels. Elapsed and remaining time
+  and a progress bar describe the overall duration, not just one cycle. Limits are fixed while a
   program is running. Stop before changing the program or using manual control.
 - **Stop all** cancels a program (if running) and sends all-off immediately,
   retaining a healthy link for 60 seconds. Use Disconnect to close it sooner;
   check the physical device if needed.
+
+## Create and manage custom programs
+
+Open **Manage programs** below the controls. This workspace is intentionally
+available even without a Bluetooth connection: editing and preview only
+change a local draft and never operate the device.
+
+1. Choose **New** for a blank zero-valued program, or choose a built-in or
+   saved program and **Duplicate** to make an independent draft. Use **Edit
+   saved** to revise an existing custom program.
+2. Name it, set a cycle duration (1–120 seconds), and choose the curve to
+   drag. Use Add time point and Remove point to edit the shared timeline.
+   Drag a marker horizontally to change its common time and vertically to
+   change the selected curve. You can also select a point and enter exact
+   time/percentage values using the keyboard.
+3. The three channels share each time point. Times use quarter-second
+   increments, and all relative values are whole percentages from 0–100.
+   The paired first and last points always match for a continuous loop.
+   Up to 49 points and 24 custom programs per configured device are supported.
+4. **Preview cycle** animates only the graph. No output is sent. **Save
+   program** persists the definition inside Home Assistant, not in this
+   browser. The Programs selector now includes the saved definition.
+5. Connect explicitly, select the saved pattern, set independent activation
+   limits and duration, then explicitly press Start. The backend snapshots
+   the definition at start so editing or deleting it later cannot change
+   an already-running program.
+
+Use **Import / export** to copy JSON or download a program file.
+Paste JSON or choose a file, then press **Import draft**; this validates
+the file and loads it as a new, unsaved draft. It never starts or
+overwrites a program. The export includes only the name, cycle and points;
+no device address, connection details, activation limits or credentials.
+The version-one format is:
+
+```json
+{"format":"j-paean-program","version":1,"program":{"name":"Example","cycle_seconds":4,"frames":[[0,0,0,0],[2,40,20,10],[4,0,0,0]]}}
+```
+
+Built-in presets cannot be edited or deleted, only duplicated. Deleting
+a saved program requires confirmation. If another dashboard has updated a
+program, stale edits/deletes are rejected; reopen the latest definition.
+Saved programs survive restarts and integration updates; deleting the
+config entry removes its library, so export definitions you want to keep
+before removing the integration. Programs/settings are not shared publicly.
 
 ## Built-in programs
 
@@ -120,14 +169,18 @@ failure. Manual nonzero changes are rejected while a program is active;
 a manual zero request safely cancels the whole program.
 
 The `j_paean.start_program` action targets the J-Paean Program sensor and
-requires the preset ID, duration in seconds and all three individual limits.
+requires the built-in or custom program ID, duration in seconds and all three individual limits.
+Use the Program sensor's custom_programs attribute to find saved IDs.
+The permission-checked save_program and delete_program actions target the same sensor.
+Edits/deletes require the current revision. These actions do not connect to or actuate the device.
 The sensor exposes connection state, readiness, selected preset, running
 status and end time. The
 card uses these same backend definitions for its graph. During a program
 the controller reports levels to Home Assistant at most approximately once
 a second, apart from normal connection/disconnection notifications. Home
 Assistant may record the commanded levels and program state in its history;
-configure Recorder exclusions yourself if you prefer not to retain that data.
+large program definition attributes are excluded from Recorder by default.
+Configure Recorder exclusions yourself if you prefer not to retain other data.
 
 This is a pilot: choose short durations, low limits, and keep physical stop
 controls accessible. Do not run unattended; the software duration is a
@@ -213,7 +266,8 @@ source and asks the user to select/confirm their discovered device.
 
 ## Remove / roll back
 
-First press Disconnect and verify the physical device is stopped. Delete the
+First press Disconnect and verify the physical device is stopped. Export any saved
+custom programs you want to keep. Delete the
 J-Paean config entry in Devices & services, remove only
 `/config/custom_components/j_paean/`, then restart Home Assistant. Retain the
 archive to reinstall if desired. No other integrations or configuration
@@ -235,9 +289,12 @@ immediate explicit disconnect, shutdown, canceled stop callers, no replay
 after connection loss, preset interpolation and limits, program completion
 and stop retaining the session, manual override protection and program loss.
 JavaScript behavior tests cover the card's manual command, graph data, program
-limits, connect/disconnect readiness, start and stop requests using mocked HA entities. Syntax checks were
+limits, connect/disconnect readiness, start and stop requests using mocked HA entities. Storage tests cover validation,
+reload, duplication, revision conflicts, failures, limits, custom program execution
+and immutable active snapshots. Card tests also check editing, preview, import/export,
+custom selection and countdown without physical actuation. Syntax checks were
 also run over the HA-facing Python and JavaScript modules.
-The latest config flow, Bluetooth API behavior and physical operation still
+The new editor/storage integration and physical operation still
 need verification on the target (Core 2026.12.4 at development time).
 If errors occur, look for J-Paean messages in system logs; redact addresses
 and scanner names before sharing logs publicly.
